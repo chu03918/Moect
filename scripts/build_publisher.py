@@ -25,7 +25,11 @@ def main():
             StringStruct('InternalName','MoectPublisher'),StringStruct('OriginalFilename','Moect发布中心.exe')])]),
         VarFileInfo([VarStruct('Translation',[0x0804,1200])])])
     version.write_text(str(info),encoding='utf-8')
-    output=root.parents[1]/'outputs'/VERSION
+    import argparse,hashlib
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--operator-dir',type=Path)
+    pair=parser.parse_args().operator_dir
+    output=pair.resolve() if pair else root.parents[1]/'outputs'/VERSION
     output.mkdir(parents=True,exist_ok=True)
     env=os.environ.copy();windows=Path(env.get('SystemRoot',r'C:\Windows'))
     env['PATH']=os.pathsep.join([str(Path(sys.executable).parent),str(Path(sys.base_prefix)),str(windows/'System32'),str(windows)])
@@ -39,6 +43,11 @@ def main():
         '--exclude-module','wx4','--exclude-module','core.service',
         '--collect-all','webview','--collect-all','pythonnet','--collect-all','clr_loader',
         '--hidden-import','webview.platforms.edgechromium','--hidden-import','webview.platforms.winforms',str(root/'publisher_app.py')]
+    if pair:
+        pin=support/'operator.sha256'
+        with (output/'Moect授权中心.exe').open('rb') as f:
+            pin.write_text(hashlib.file_digest(f,'sha256').hexdigest(),encoding='ascii')
+        command[-1:-1]=['--add-data',str(pin)+';.']
     subprocess.run(command,cwd=root,env=env,check=True)
     print(str(output/'Moect发布中心.exe'))
 

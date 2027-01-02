@@ -1,7 +1,7 @@
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {PluginIcon} from './PluginIcon'
 import {SegmentedControl} from '@/components/ui/segmented-control'
-import {PassBanner,PassDialog,ThemeTargets,LockedButton,type Pass} from './PluginPass'
+import {PassBanner,PassDialog,ThemeTargets,selectedTargets,LockedButton,type Pass} from './PluginPass'
 import {ScanText, MessagesSquare, BookOpen, ArrowUpRight, Sparkles, CheckCircle2, ChevronRight, Download, FileArchive, FolderOpen, Import, Info, Palette, Send, ShieldCheck, Trash2, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {AnimatedCollapse} from '@/components/ui/animated-collapse'
@@ -15,8 +15,7 @@ import {formatBytes} from './formatBytes'
 import './plugins.css'
 
 // Keep the UI with its running build. A later rebuild replaces hashed files on disk.
-import AssistantWorkspace from './AssistantWorkspace'
-import MediaArchiveWorkspace from './MediaArchiveWorkspace'
+import ExtensionPanel from './ExtensionPanel'
 
 const aiTypes=new Set(['assistant','knowledge','reply'])
 const filters=[{value:'all',label:'全部'},{value:'ready',label:'已安装'},{value:'tools',label:'功能'},{value:'theme',label:'主题'}] as const
@@ -24,36 +23,51 @@ const phases = {downloading:'正在下载', verifying:'正在校验', installing
 type Transfer = {received:number; total:number; rate:number; stalled?:boolean; retry:boolean}
 export type Plugin = {
   id:string; name:string; description:string; version:string; size:number; installedSize:number
-  installed:boolean; enabled:boolean; supported?:boolean; incompatibility?:string; unlisted?:boolean
+  installed:boolean; enabled:boolean; migrationBlocked?:boolean; supported?:boolean; incompatibility?:string; unlisted?:boolean
   paid?:boolean;preview?:boolean;locked?:boolean;type?:string; local?:boolean; author?:string; source?:string; manualUrl?:string; light?:string; dark?:string
   checking?:boolean; updateVersion?:string; updateIssue?:string; checkError?:string; checkedAt?:number
   phase?:keyof typeof phases | 'idle' | 'error'; progress?:number; error?:string
   permissions?:string[]; listingOnly?:boolean; needsUpgrade?:boolean; updateNeedsUpgrade?:boolean
-  transfer?:Transfer; resumeBytes?:number
+  transfer?:Transfer; resumeBytes?:number; runtimeKey?:string
 }
 const inProgress = (p:Plugin):p is Plugin & {phase:keyof typeof phases} => !!p.phase && p.phase in phases
-export const pluginUpdate = (p:Plugin) => p.installed && !p.local && !p.unlisted && !p.locked && p.updateVersion
+const compatible=(p:Plugin)=>p.supported!==false&&!p.incompatibility&&!p.needsUpgrade&&!p.listingOnly
+const enabled=(p:Plugin)=>p.installed&&p.enabled&&compatible(p)&&!p.locked
+const available=(p:Plugin)=>enabled(p)&&!inProgress(p)&&p.runtimeKey!==''
+const tool=(p:Plugin)=>p.type==='tool'&&p.paid&&!p.local&&available(p)
+// An incompatible installed copy can still have a compatible replacement.
+// Only the host's concrete offer can enable the update action or badge.
+const online=(p:Plugin)=>!p.local&&!p.preview&&!p.unlisted
+const offered = (p:Plugin) => p.installed&&online(p)&&!p.updateIssue&&!p.listingOnly&&
+  !p.updateNeedsUpgrade&&p.updateVersion!==p.version&&p.updateVersion
+export const pluginUpdate = (p:Plugin) => !p.locked&&offered(p)
+
+// Keep the palette while replacing files, but wait for the host to release
+// its write lock before mounting a scene (also after failure or cancellation).
+export function themeSelection(plugins:Plugin[],id?:string) {
+  const row=id&&plugins.find(p=>p.type==='theme'&&p.id+'/'+p.version===id&&enabled(p))
+  return row?{art:id,scene:inProgress(row)?undefined:id}:{art:undefined,scene:undefined}
+}
 
 export function voiceEnabled(plugins:Plugin[]) {
-  return plugins.some(p=>(p.id==='sensevoice'||p.type==='voice') && p.enabled && p.supported!==false && !inProgress(p))
+  return plugins.some(p=>(p.id==='sensevoice'||p.type==='voice')&&available(p))
 }
 
 export function notifyPluginChanges(previous:Plugin[]=[], current:Plugin[]=[], failure?:{id:string;name:string;error:string}) {
   if (failure) toast.error(failure.name+'插件操作未完成',{id:'plugin-'+failure.id,description:failure.error})
   for (const old of previous) {
-    if (old.installed&&!current.some(p=>p.id===old.id))
+    if (old.id!==failure?.id&&old.installed&&!current.some(p=>p.id===old.id))
       toast.success(old.name+'插件已卸载',{id:'plugin-'+old.id,duration:2400})
   }
   for (const plugin of current) {
+    if (plugin.id===failure?.id)continue
     const before=previous.find(p=>p.id===plugin.id)
     const id='plugin-'+plugin.id
-    if (!before) {
-      if (plugin.installed) toast.success(plugin.name+'插件已安装',{id,duration:2400})
-      continue
-    }
-    if (before.installed!==plugin.installed)
-      toast.success(plugin.name+(plugin.installed?'插件已安装':'插件已卸载'),{id,duration:2400})
-    else if (plugin.installed&&before.version!==plugin.version)
+    if (plugin.installed&&!before?.installed)
+      toast.success(plugin.name+'插件已安装 v'+plugin.version,{id,duration:2400})
+    else if (before?.installed&&!plugin.installed)
+      toast.success(plugin.name+'插件已卸载',{id,duration:2400})
+    else if (before?.installed&&before.version!==plugin.version)
       toast.success(plugin.name+'已更新至 v'+plugin.version,{id,duration:2400})
   }
 }
@@ -108,7 +122,7 @@ function PluginSwitch({onCheckedChange,disabled,...props}:Omit<React.ComponentPr
     }}/>
 }
 
-function BuiltinCard({enabled,pending,onChange,activate,limited,locked,schedule}:{schedule?:boolean;activate?:(event:React.MouseEvent<HTMLElement>)=>void;limited:boolean;locked:boolean;enabled:boolean;pending:boolean;onChange:(checked:boolean)=>Promise<void>}) {
+function BuiltinCard({enabled,pending,onChange,activate,limited,locked,schedule,bound,open}:{open:()=>void;bound?:boolean;schedule?:boolean;activate?:(event:React.MouseEvent<HTMLElement>)=>void;limited:boolean;locked:boolean;enabled:boolean;pending:boolean;onChange:(checked:boolean)=>Promise<void>}) {
   const group=!!activate
   const title=schedule?'定时导出':group?'群聊年报':'个人与双人年报'
   return <section className="settings-card plugin-card" aria-label={title}>
@@ -132,7 +146,8 @@ function BuiltinCard({enabled,pending,onChange,activate,limited,locked,schedule}
     </header>
     <p className="mt-5 text-[13px] leading-relaxed text-muted-foreground">{schedule?'按时间或间隔自动导出指定会话，支持刷新快照和增量更新。关闭主窗口后，可在后台继续执行。':group?'选一个群，回看最热闹的一天、群友趣味称号和入群、改名等大事。可保存为离线 HTML。':'回顾一年的聊天日历、活跃时段和常聊好友，也可以和一位好友生成双人年报。所有统计均在本机完成。'}</p>
     <footer className="mt-auto flex min-h-9 items-center pt-5">
-      {locked?<div className="ml-auto"><LockedButton open={activate}/></div>:
+      {enabled&&!locked&&<Button variant="outline" className="order-last ml-auto" onClick={open}>{schedule?'管理计划':'打开年报'}<ChevronRight/></Button>}
+      {locked?<div className="ml-auto"><LockedButton open={activate} bound={bound}/></div>:
       <label className="flex items-center gap-2.5 text-[13px] has-[:enabled]:cursor-pointer">
         <PluginSwitch aria-label={'启用'+title} checked={enabled} disabled={pending} onCheckedChange={onChange}/>
         {enabled?'已启用':'已停用'}
@@ -141,8 +156,8 @@ function BuiltinCard({enabled,pending,onChange,activate,limited,locked,schedule}
   </section>
 }
 
-type Props={checkUpdate:React.MouseEventHandler<HTMLButtonElement>;scheduleEnabled:boolean;pass?:Pass;accent?:string;scope?:string;onAppearance?:()=>Promise<void>;plugins:Plugin[]; annualEnabled:boolean; groupEnabled:boolean; onAnnualSaved:(enabled:boolean,group:boolean)=>void; onChanged:()=>Promise<void>; onAction:(action:string,payload:Record<string,string>)=>void}
-export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',scope='',onAppearance,annualEnabled,groupEnabled,onAnnualSaved,onChanged,onAction}:Props) {
+type Props={onOpenBuiltin:(tab:'annual'|'schedule')=>void;checkUpdate:React.MouseEventHandler<HTMLButtonElement>;scheduleEnabled:boolean;pass?:Pass;accent?:string;scope?:string;onAppearance?:()=>Promise<void>;plugins:Plugin[]; annualEnabled:boolean; groupEnabled:boolean; onAnnualSaved:(enabled:boolean,group:boolean)=>void; onChanged:()=>Promise<void>; onAction:(action:string,payload:Record<string,string>)=>void}
+export function PluginsPage({onOpenBuiltin,checkUpdate,plugins,scheduleEnabled,pass,accent='',scope='',onAppearance,annualEnabled,groupEnabled,onAnnualSaved,onChanged,onAction}:Props) {
   const [filter,setFilter]=useState<(typeof filters)[number]['value']>('all')
   const [passOpen,setPassOpen]=useState(false)
   const [swatches,setSwatches]=useState<Record<string,string>>({})
@@ -154,21 +169,49 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
   },[pass?.revision])
   const [passShape,recordPass]=useDialogTriggerShape()
   const [detailShape,recordDetail]=useDialogTriggerShape()
-  const [details,setDetails]=useState({id:'',visit:0})
+  const [details,setDetails]=useState<{item:Plugin;scope:string;visit:number}>()
   const [showDetail,setShowDetail]=useState(false)
-  const detail=plugins.find(p=>p.id===details.id&&p.enabled)
-  const library=plugins.find(p=>p.type==='knowledge'&&p.enabled)
+  const visit=useRef(0)
+  // An open panel belongs to one exact package, AI provider and archive.
+  // Never replace code or switch accounts underneath a running operation.
+  const detail=details&&details.scope===scope?plugins.find(p=>p.id===details.item.id&&
+    p.type===details.item.type&&p.version===details.item.version&&p.runtimeKey===details.item.runtimeKey&&available(p)):undefined
+  const library=plugins.find(p=>p.type==='knowledge'&&available(p))||plugins.find(p=>p.type==='knowledge'&&(p.installed||online(p)))
+  const updates=plugins.filter(p=>pluginUpdate(p)||p.installed&&inProgress(p)&&p.updateVersion)
+  const [onlyUpdates,setOnlyUpdates]=useState(false)
+  useEffect(()=>{if(!updates.length)setOnlyUpdates(false)},[updates.length])
+  const focusing=onlyUpdates&&updates.length>0
+  function locate(id:string){
+    setFilter('all')
+    setOnlyUpdates(false)
+    requestAnimationFrame(()=>{
+      const card=document.getElementById('plugin-card-'+id)
+      card?.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+      card?.focus({preventScroll:true})
+    })
+  }
   const activate=(event:React.MouseEvent<HTMLElement>)=>{recordPass(event);setPassOpen(true)}
   function openDetails(event:React.MouseEvent<HTMLElement>,row:Plugin){
-    recordDetail(event);setDetails(prev=>({id:row.id,visit:prev.visit+1}));setShowDetail(true)
+    recordDetail(event);setDetails({item:row,scope,visit:++visit.current});setShowDetail(true)
   }
-  useEffect(()=>{if(!detail)setShowDetail(false)},[detail])
+  useLayoutEffect(()=>{
+    if(!details)return
+    if(!detail){setShowDetail(false);setDetails(undefined);return}
+    if(showDetail)return
+    // Allow the existing exit animation to finish, then release the entire panel.
+    const timer=window.setTimeout(()=>setDetails(undefined),450)
+    return ()=>clearTimeout(timer)
+  },[details,!!detail,showDetail])
   const [pending,setPending]=useState(false)
   const [request,setRequest]=useState<{key:string;at:number}>()
   const [importOpen,setImportOpen]=useState(false)
   const [importShape,recordImport]=useDialogTriggerShape()
   const [removeShape,recordRemove]=useDialogTriggerShape()
   const [removing,setRemoving]=useState<Plugin>()
+  const canUninstall=plugins.some(p=>p.id===removing?.id&&p.installed&&p.type===removing.type&&p.version===removing.version)
+  function confirmUninstall(event:React.MouseEvent<HTMLElement>,item:Plugin){
+    recordRemove(event);setRemoving(item);setRemoveOpen(true)
+  }
   const [removeOpen,setRemoveOpen]=useState(false)
   const busy=pending||plugins.some(inProgress)
   const manualCheck=request?.key
@@ -215,11 +258,13 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
   }
 
   const offers=new Set(pass?.freePluginIds)
+  const migrated=new Set(pass?.migratedIds)
+  const reinstall=plugins.some(p=>migrated.has(p.id)&&!p.installed&&!p.locked&&online(p)&&compatible(p))
   const cards=[
     ...plugins.map(plugin=>({id:plugin.id,paid:!!plugin.paid,theme:plugin.type==='theme',installed:plugin.installed,plugin})),
     {id:'builtin:annual',paid:false,theme:false,installed:true,enabled:annualEnabled,setting:'annual_enabled'},
     {id:'builtin:schedule',paid:false,theme:false,installed:true,enabled:scheduleEnabled,setting:'schedule_enabled'},
-    {id:'builtin:groups',paid:true,theme:false,installed:true,enabled:groupEnabled,setting:'group_annual_enabled'},
+    ...(pass?.groupAvailable===false?[]:[{id:'builtin:groups',paid:true,theme:false,installed:true,enabled:groupEnabled,setting:'group_annual_enabled'}]),
   ]
   // Promotion and ownership are independent. Activating a pass must not reshuffle the grid.
   const rank=(item:typeof cards[number])=>!item.paid?0:offers.has(item.id)?1:2
@@ -238,22 +283,26 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
     </header>
 
     {pass&&<>
-      <PassBanner pass={pass} open={activate} manual={refreshing} pending={pending||refreshing&&checking} refresh={()=>act('plugin_refresh',{})}/>
+      <PassBanner pass={pass} open={activate} manual={refreshing} reinstall={reinstall} pending={pending||refreshing&&checking} refresh={()=>act('plugin_refresh',{})}/>
       <div className="plugin-filter">
-        <SegmentedControl<typeof filter> label="插件分类" value={filter} onChange={setFilter} options={filters}/>
+        <SegmentedControl<typeof filter> label="插件分类" value={filter} onChange={v=>{setOnlyUpdates(false);setFilter(v)}} options={filters}/>
+        {updates.length>0&&<button type="button" className="plugin-updates" aria-pressed={focusing} onClick={()=>{setFilter('all');setOnlyUpdates(!focusing)}}>
+          <Download size={14}/>{focusing?'显示全部':'可更新 · '+updates.length}
+        </button>}
         {pass.voice&&<span className="text-xs text-muted-foreground">导出转写 · {pass.voice==='sensevoice'?'SenseVoice':'Zipformer'}</span>}
       </div>
       <PassDialog open={passOpen} shape={passShape} pass={pass} close={()=>setPassOpen(false)} changed={onChanged}/>
-      {detail&&detail.type==='theme'&&<ThemeTargets key={detail.id} open={showDetail} item={detail} shape={detailShape} pass={pass} accent={accent} close={()=>setShowDetail(false)} changed={onAppearance||onChanged}/>}
-      {detail&&detail.type==='media'&&<MediaArchiveWorkspace key={detail.id+scope+details.visit} item={detail} scope={scope} shape={detailShape} open={showDetail} close={()=>setShowDetail(false)}/>}
-      {detail&&aiTypes.has(detail.type||'')&&<AssistantWorkspace key={detail.id+scope+details.visit} item={detail} scope={scope} shape={detailShape} open={showDetail} close={()=>setShowDetail(false)}/>}
+      {detail&&detail.type==='theme'&&<ThemeTargets key={details?.visit} open={showDetail} item={detail} shape={detailShape} pass={pass} accent={accent} close={()=>setShowDetail(false)} changed={onAppearance||onChanged}/>}
+      {detail&&(detail.type==='media'||tool(detail)||aiTypes.has(detail.type||''))&&
+        <ExtensionPanel key={details?.visit} item={detail} scope={scope} shape={detailShape} open={showDetail} close={()=>setShowDetail(false)}/>}
     </>}
     <div className="plugin-list">
       {cards.map(item=>{
+        if(focusing&&(!('plugin' in item)||!updates.includes(item.plugin)))return null
         if(filter==='theme'&&!item.theme||filter==='ready'&&!item.installed||filter==='tools'&&item.theme)return null
         const limited=rank(item)===1&&!pass?.active
         if(!('plugin' in item))return <BuiltinCard key={item.id} enabled={item.enabled} pending={pending}
-          schedule={item.id==='builtin:schedule'} activate={item.paid?activate:undefined}
+          open={()=>onOpenBuiltin(item.id==='builtin:schedule'?'schedule':'annual')} schedule={item.id==='builtin:schedule'} bound={pass?.bound||pass?.retryRead} activate={item.paid?activate:undefined}
           locked={item.paid&&!pass?.active&&!limited} limited={limited}
           onChange={enabled=>act('settings',{[item.setting]:enabled})}/>
         const p=item.plugin
@@ -263,18 +312,20 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
         const ai=aiTypes.has(p.type||'')
         const media=p.type==='media'
         const working=inProgress(p)
+        const supported=compatible(p)
+        const applied=pass&&p.paid&&theme&&enabled(p)?selectedTargets(pass,accent,p.id).map(([,label])=>label):[]
         const next=pluginUpdate(p)
         const release=next||p.version
-        const manualDownload=p.supported!==false&&p.manualUrl&&
+        const manualDownload=online(p)&&!p.paid&&(supported||next)&&p.manualUrl&&
           <Button variant="outline" title={`从 GitHub 下载${p.name} v${release}`}
             onClick={()=>onAction('online_open_link',{url:p.manualUrl!})}>手动下载</Button>
         const waiting=p.checking||(manualCheck===p.id&&checking)
         const updateLabel=waiting?'正在检查插件更新':next?(p.resumeBytes?'继续更新至 v':'更新至 v')+next:p.checkError?'重新检查插件更新':'检查插件更新'
         const feedback=manualCheck!==p.id?'':pending||waiting?'正在检查…':p.checkError?'检查失败，请重试':
-          p.unlisted?'插件已下架':p.updateIssue||(next?`发现新版 v${next}`:'已是最新版本')
+          p.unlisted?'插件已下架':p.updateIssue||(next?`发现新版 v${next}`:supported?'已是最新版本':'暂无兼容版本')
         const progress=Math.max(0,Math.min(100,p.progress||0))
-        const upgrade=(p.updateNeedsUpgrade||p.needsUpgrade&&!next)&&<Button variant="outline" onClick={checkUpdate}><Download/>检查主程序更新</Button>
-        return <section key={p.id} className="settings-card plugin-card" aria-label={p.name}>
+        const upgrade=!next&&(p.updateNeedsUpgrade||p.needsUpgrade)&&<Button variant="outline" onClick={checkUpdate}><Download/>检查主程序更新</Button>
+        return <section key={p.id} id={'plugin-card-'+p.id} tabIndex={-1} className="settings-card plugin-card" aria-label={p.name}>
           <header className="relative flex items-center gap-4">
             <PluginIcon id={p.id} type={p.type} light={p.light} dark={p.dark}/>
             <div className="min-w-0">
@@ -304,18 +355,22 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
             : p.description}</p>
           {theme&&!p.incompatibility&&<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1"><ShieldCheck size={14}/>无需数据权限</span>
-            <span>{p.paid?'软件 · HTML · 年报':'启用后在「设置 → 外观」中选择'}</span>
+            {applied.length?<span className="text-primary">已用于{applied.join('、')}</span>:<span>{p.paid?'软件 · HTML · 年报':'启用后在「设置 → 外观」中选择'}</span>}
           </div>}
+          {p.unlisted&&p.installed&&<p className="mt-2 text-xs leading-5 text-muted-foreground">已下架 · 保留本机安装，卸载后暂时无法在线重装。</p>}
           {!theme&&!!p.permissions?.length&&<div className="mt-2 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground"><ShieldCheck className="mt-0.5 size-3.5 shrink-0"/><span>{p.permissions.join(' · ')}</span></div>}
-          {p.enabled&&!working&&<div className="mt-3 flex flex-wrap items-center gap-2">
+          {ai&&!working&&enabled(p)&&p.runtimeKey===''&&<p className="mt-3 text-xs leading-5 text-muted-foreground">此配方需要 AI 组件。请先安装并启用一款可用的 AI 助手、知识库或回复插件。</p>}
+          {available(p)&&<div className="mt-3 flex flex-wrap items-center gap-2">
             {ai&&<Button disabled={busy} onClick={e=>openDetails(e,p)}><Sparkles/>{p.type==='knowledge'?'打开知识库':p.type==='reply'?'起草回复':'打开助手'}</Button>}
             {media&&<Button disabled={busy} onClick={e=>openDetails(e,p)}><FolderOpen/>管理归档</Button>}
+            {tool(p)&&<Button disabled={busy} onClick={e=>openDetails(e,p)}><Sparkles/>打开工具</Button>}
             {p.paid&&theme&&<Button variant="outline" disabled={busy} onClick={e=>openDetails(e,p)}><Palette/>应用主题</Button>}
-            {asr&&plugins.some(k=>k!==p&&k.installed&&(k.type==='voice'||k.id==='sensevoice'))&&(
+            {asr&&(
               pass?.voice===p.id?<span className="inline-flex items-center gap-1.5 text-xs text-primary"><CheckCircle2 size={15}/>当前导出模型</span>:
               <Button variant="outline" disabled={busy} onClick={()=>act('plus_voice',{id:p.id})}>用于导出</Button>)}
-            {p.type==='bge'&&(library?.enabled?<Button variant="outline" disabled={busy} onClick={e=>openDetails(e,library)}>打开知识库</Button>:
-              <span className="text-xs text-muted-foreground">请安装并启用 AI 知识库后使用。</span>)}
+            {p.type==='bge'&&(library&&available(library)?<Button variant="outline" disabled={busy} onClick={e=>openDetails(e,library)}><BookOpen/>打开知识库</Button>:
+              library?<Button variant="outline" onClick={()=>locate(library.id)}>{library.installed?'查看知识库设置':'前往安装知识库'}<ChevronRight/></Button>:
+              <span className="text-xs text-muted-foreground">搭配 AI 知识库使用，当前目录暂未提供知识库。</span>)}
           </div>}
           <AnimatedCollapse open={working&&p.phase!=='removing'}>
             <div className="pt-5">
@@ -328,7 +383,7 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
             </div>
           </AnimatedCollapse>
           {p.installed&&p.updateIssue&&!p.incompatibility&&<p className="pt-2 text-xs leading-5 text-muted-foreground">{p.updateIssue}</p>}
-          {p.incompatibility&&<p role="alert" className="pt-3 text-[13px] leading-relaxed text-red-600 dark:text-red-400">{p.incompatibility}</p>}
+          {p.incompatibility&&<p role="alert" className="pt-3 break-words text-[13px] leading-relaxed text-red-600 dark:text-red-400">{p.incompatibility}</p>}
           {p.phase==='error'&&p.error&&p.error!==p.incompatibility&&<p role="alert" className="pt-3 break-words text-xs leading-relaxed text-red-600 dark:text-red-400">{p.error}</p>}
           {p.installed&&!working&&upgrade&&<div className="mt-3">{upgrade}</div>}
           <footer className="mt-auto flex min-h-9 flex-wrap items-center justify-between gap-3 pt-5">
@@ -338,48 +393,52 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
                   (p.phase==='downloading'?' · 总进度 ':' · ')+Math.floor(progress)+'%'}
               </span>
               {p.phase!=='removing'&&<Button key="cancel" variant="outline" disabled={pending||p.phase==='cancelling'} onClick={()=>act('plugin_cancel',{id:p.id})}>取消</Button>}
-            </> : !p.installed&&p.supported===false ? <>
-              <span className="text-xs text-muted-foreground">{p.needsUpgrade?'需要新版 Moect':'当前环境暂不支持'}</span>
+            </> : p.migrationBlocked ? <>
+              <span className="text-xs text-muted-foreground">插件文件已保留</span>
+              <Button variant="outline" disabled={busy||refreshing||checking} onClick={()=>act('plugin_refresh',{})}>重试迁移</Button>
+            </> : !p.installed&&!supported ? <>
+              <span className="text-xs text-muted-foreground">{p.needsUpgrade?'需要新版 Moect':'暂未提供兼容版本'}</span>
               {upgrade}
             </> : p.locked ? <>
-              <span className="text-xs text-muted-foreground">{p.installed?'已安装 · 未授权':formatBytes(p.size)}</span>
+              <span className="text-xs text-muted-foreground">{p.installed?<>已安装 · {pass?.retryRead?'待读取授权':pass?.bound?'待验证授权':'未授权'}{offered(p)&&' · 新版 v'+p.updateVersion}</>:formatBytes(p.size)}</span>
               <div className="ml-auto flex items-center gap-1">
-                {p.installed&&<Button variant="ghost" onClick={e=>{recordRemove(e);setRemoving(p);setRemoveOpen(true)}} disabled={busy}><Trash2/>卸载</Button>}
-                <LockedButton open={activate}/>
+                {p.installed&&<Button variant="ghost" onClick={e=>confirmUninstall(e,p)} disabled={busy}><Trash2/>卸载</Button>}
+                <LockedButton open={activate} bound={pass?.bound||pass?.retryRead}/>
               </div>
             </> : p.installed ? <>
               <div className="flex flex-wrap items-center gap-2.5">
                 <label className="flex items-center gap-2.5 text-[13px] has-[:enabled]:cursor-pointer">
-                  <PluginSwitch aria-label={'启用'+p.name} checked={p.enabled&&p.supported!==false} disabled={busy||p.supported===false}
-                    onCheckedChange={enabled=>act('plugin_toggle',{id:p.id,enabled})}/>
-                  {p.incompatibility?'暂不兼容':p.supported===false?'当前系统不支持':p.enabled?'已启用':'已停用'}
+                  <PluginSwitch aria-label={'启用'+p.name} checked={enabled(p)} disabled={busy||!supported}
+                    onCheckedChange={enabled=>act('plugin_toggle',{id:p.id,enabled,installedVersion:p.version})}/>
+                  {!supported?'暂不兼容':!p.enabled?'已停用':p.runtimeKey===''?'等待 AI 组件':'已启用'}
                 </label>
                 <span aria-live="polite" className="text-xs text-muted-foreground" title={feedback&&p.checkError||undefined}>
                   {feedback||(p.installedSize>0&&'占用 '+formatBytes(p.installedSize))}
                 </span>
               </div>
-              <div className="ml-auto flex items-center gap-2">
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                 {manualDownload}
-                {!p.local&&!p.unlisted&&<button type="button" className={'online-update-shortcut'+(next?' available':'')}
+                {next?
+                  <Button disabled={busy||waiting} className="relative" onClick={()=>act('plugin_update',{id:p.id,version:next})}><Download/>{updateLabel}<i className="online-update-dot" aria-hidden="true"/></Button>:
+                  online(p)&&<button type="button" className="online-update-shortcut"
                   title={updateLabel} aria-label={updateLabel} aria-busy={!!waiting}
                   disabled={busy||waiting}
-                  onClick={()=>next?act('plugin_update',{id:p.id,version:next}):act('plugin_check',{id:p.id})}>
+                  onClick={()=>act('plugin_check',{id:p.id})}>
                   {waiting?<Loader/>:<Download size={16}/>}
-                  {next&&<i className="online-update-dot" aria-hidden="true"/>}
                 </button>}
                 <Button key="remove" variant="ghost" className="text-muted-foreground hover:text-red-600 dark:hover:text-red-400"
-                  onClick={event=>{recordRemove(event);setRemoving(p);setRemoveOpen(true)}} disabled={busy}>
+                  onClick={event=>confirmUninstall(event,p)} disabled={busy}>
                   <Trash2/>卸载
                 </Button>
               </div>
             </> : <>
               <span className="text-xs text-muted-foreground tabular-nums">
-                {p.incompatibility?'暂不兼容':p.supported===false?'当前系统不支持':p.resumeBytes?<>已下载 {formatBytes(p.resumeBytes)} / {formatBytes(p.size)}</>:<>下载 {formatBytes(p.size)}{p.installedSize>0&&' · 安装后 '+formatBytes(p.installedSize)}</>}
+                {p.resumeBytes?<>已下载 {formatBytes(p.resumeBytes)} / {formatBytes(p.size)}</>:<>下载 {formatBytes(p.size)}{p.installedSize>0&&' · 安装后 '+formatBytes(p.installedSize)}</>}
               </span>
               <div className="ml-auto flex items-center gap-2.5">
                 {manualDownload}
-                <Button disabled={busy||p.supported===false} onClick={()=>act('plugin_install',{id:p.id})}>
-                  <Download/>{p.resumeBytes?'继续下载':p.phase==='error'?'重新下载':'在线安装'}
+                <Button disabled={busy} onClick={()=>act('plugin_install',{id:p.id})}>
+                  <Download/>{p.resumeBytes?'继续下载':p.phase==='error'?'重新下载':migrated.has(p.id)?'重新安装':'在线安装'}
                 </Button>
               </div>
             </>}
@@ -389,12 +448,12 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
     </div>
 
     {filter==='theme'&&!plugins.some(p=>p.type==='theme'&&(!p.unlisted||p.installed))&&<p className="py-10 text-center text-sm text-muted-foreground">暂无可用主题，可稍后刷新或导入本地配色。</p>}
-    {filter!=='ready'&&plugins.some(p=>p.supported!==false&&!p.paid&&!p.local&&!p.unlisted&&(!p.installed||pluginUpdate(p)))&&<div className="mt-5 flex items-start gap-2 text-xs leading-5 text-muted-foreground">
+    {filter!=='ready'&&plugins.some(p=>!p.paid&&online(p)&&(!p.installed&&compatible(p)||pluginUpdate(p)))&&<div className="mt-5 flex items-start gap-2 text-xs leading-5 text-muted-foreground">
       <Info className="mt-0.5 size-4 shrink-0"/>
       <p>免费插件在线安装使用 Cloudflare。网络不稳导致下载失败或卡住时，可从 GitHub 手动下载后导入。</p>
     </div>}
 
-    {filter==='all'&&<PluginPreview/>}
+    {filter==='all'&&!focusing&&<PluginPreview/>}
 
     <Dialog open={importOpen} onOpenChange={open=>{if(!pending)setImportOpen(open)}}>
       <DialogContent frosted triggerShape={importShape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
@@ -416,11 +475,12 @@ export function PluginsPage({checkUpdate,plugins,scheduleEnabled,pass,accent='',
       <DialogContent frosted triggerShape={removeShape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
         <DialogTitle className="[overflow-wrap:anywhere]">卸载「{removing?.name}」？</DialogTitle>
         <DialogDescription className="mt-3 leading-relaxed">
-          将移除本机上的插件文件，已导出的内容会保留。{removing?.type==='media'&&'将关闭自动检查，保留已选归档。'}{(removing?.id==='sensevoice'||removing?.type==='voice')&&'转写缓存可在「设置」的「缓存与存储」中清理。'}
+          {!canUninstall?'插件状态已变化，请关闭后重新选择。':
+            <>将移除本机上的插件文件，已导出的内容会保留。{removing?.type==='media'&&'将关闭自动检查，保留已选归档。'}{(removing?.id==='sensevoice'||removing?.type==='voice')&&'转写缓存可在「设置」的「缓存与存储」中清理。'}</>}
         </DialogDescription>
         <div className="mt-6 flex justify-end gap-2">
           <Button variant="ghost" disabled={pending} onClick={()=>setRemoveOpen(false)}>取消</Button>
-          <Button className="bg-red-600 text-white hover:bg-red-700" disabled={busy} onClick={()=>act('plugin_uninstall',{id:removing?.id})}>确认卸载</Button>
+          <Button className="bg-red-600 text-white hover:bg-red-700" disabled={busy||!canUninstall} onClick={()=>act('plugin_uninstall',{id:removing?.id,installedVersion:removing?.version})}>确认卸载</Button>
         </div>
       </DialogContent>
     </Dialog>

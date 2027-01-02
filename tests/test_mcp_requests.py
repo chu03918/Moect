@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from mcp.server.fastmcp.exceptions import ToolError
 
+from core import annual_group
 from core.data import Archive
 from core.service import Service
 from core.sqlite_export import message_table
@@ -220,6 +221,10 @@ class MCPRequestTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ToolError):
                 await self.call('annual_report',mode=mode,**args)
             with patch('core.plus_catalog.require_group') as check:
+                if not annual_group.available():
+                    with self.assertRaisesRegex(ToolError, '未包含群聊年报组件'):
+                        await self.call('annual_report',mode=mode,**args)
+                    continue
                 data=await self.call('annual_report',mode=mode,**args)
                 check.assert_called_once_with(self.s.root)
             self.assertEqual(data['mode'],mode)

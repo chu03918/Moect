@@ -95,8 +95,8 @@ class Scheduler:
             except (ValueError, TypeError, OverflowError):
                 continue
         cfg['schedules'] = clean
-        from .media_archive import MediaArchive
-        self.media = MediaArchive(self)
+        from .premium_runtime import media
+        self.media = media(self)
 
     @property
     def rows(self):

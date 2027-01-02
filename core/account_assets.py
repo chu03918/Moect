@@ -308,6 +308,15 @@ def moment_from_row(row,owner=None):
                 digest=hashlib.md5(value.encode()).hexdigest();hashes.append(digest);group.append(digest)
         result['media'].append({'id':media_id,'kind':kind,'_media':{'urls':[{'url':v,'role':role,'encrypted':bool(stream_keys)} for v,role in ((normalized_url,'main'),(normalized_thumb,'thumbnail')) if v],
                                  'hashes':list(dict.fromkeys(hashes)),'main_hashes':main_hashes,'thumbnail_hashes':thumbnail_hashes,'keys':keys,'stream_keys':list(dict.fromkeys(stream_keys)),'paths':[]}})
+        if kind=='video' and url_node is not None:
+            attributes={k.lower():v.lower() for k,v in url_node.attrib.items()}
+            digests=[attributes[k] for k in ('md5','videomd5') if HASH.fullmatch(attributes.get(k,''))]
+            if digests:
+                size=tag(media,'size')
+                seconds=integer(tag_text(media,'videoDuration').split('.')[0])
+                result['media'][-1]['_video']={'digests':digests,
+                    'size':integer(size.get('totalSize')) if size is not None else 0,
+                    'seconds':max(0,seconds)}
     return result
 
 

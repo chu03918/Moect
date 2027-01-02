@@ -1,4 +1,4 @@
-"""Safe theme graphics. Packages contain path data or a signed PNG, never scripts or CSS."""
+"""Validate declarative artwork only. Executable components use the independent code verifier."""
 import base64
 import hashlib
 import re
@@ -146,61 +146,20 @@ def valid_scene(scene):
                for k in ('light','dark'))
 
 
-def atmosphere(scene):
-    """Only particles move. The application owns timing, shapes and reduced-motion behavior."""
-    motif=scene.get('motif','spark')
-    ink=scene['ink']
-    if motif=='tide':
-        motion='0%{opacity:0;transform:translate(0,55px)}30%{opacity:.85;transform:translate(5px,12px)}75%{opacity:.63;transform:translate(-6px,-22px)}100%{opacity:0;transform:translate(1px,-69px)}'
-    elif motif=='orbit':
-        motion='0%,62%{opacity:0;transform:translate(44px,-31px)}66%{opacity:.96}88%,100%{opacity:0;transform:translate(-54px,38px)}'
-    elif motif=='lantern':
-        motion='0%{opacity:0;transform:translate(0,-60px) rotate(-15deg)}40%{opacity:.88;transform:translate(9px,-7px) rotate(55deg)}100%{opacity:0;transform:translate(-4px,69px) rotate(165deg)}'
-    else:
-        motion='0%,52%{opacity:0;transform:scale(.2)}59%{opacity:.95}74%{opacity:.6;transform:scale(1.15)}88%,100%{opacity:0;transform:scale(1.35)}'
-    svg=['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" fill="'+ink+'">',
-         '<style>g{opacity:.6} @media (prefers-reduced-motion:no-preference){g{transform-box:fill-box;transform-origin:center;animation:drift 5s ease-in-out infinite}}@keyframes drift{'+motion+'}</style>']
-    points=[(36,48),(281,88),(68,126),(246,27),(292,45),(22,99),(260,143),(110,24)]
-    for i,(x,y) in enumerate(points):
-        r=(4,8,4,5,7)[i%5]
-        svg.append(f'<g style="animation-delay:-{i*.81:.2f}s;animation-duration:{3.9+i*.36:.2f}s">')
-        if motif=='tide':
-            svg.append(f'<circle cx="{x}" cy="{y}" r="{r}" stroke="{ink}" stroke-width="1.7" fill="none"/><circle cx="{x-2}" cy="{y-2}" r="1.4"/>')
-        elif motif=='orbit':
-            svg.append(f'<path d="M{x} {y}l37 -24 -34 27Z"/><circle cx="{x}" cy="{y}" r="2.2"/>')
-        elif motif=='lantern':
-            svg.append(f'<path d="M{x} {y}q-9 -9 0 -14q10 8 0 14"/>')
-        elif i<4:
-            svg.append(f'<circle cx="{x}" cy="{y}" r="14" fill="none" stroke="{ink}" stroke-width="9" stroke-dasharray="2.2 6.6"/>')
-        else:
-            svg.append(f'<path d="M{x} {y-8}q1 7 8 8q-7 1 -8 8q-1 -7 -8 -8q7 -1 8 -8"/>')
-        svg.append('</g>')
-    return svg_image(''.join(svg)+'</svg>')
-
-
 def layers(scene,mode,key=''):
-    from .theme_skins import skin
-    illustrated=bool(scene.get('illustrated') or getattr(scene,'sticker',None))
-    return dict(picture=scene.picture(mode) if isinstance(scene,Scene) else scene[mode],
-                motion=atmosphere(scene),skin=skin(scene,key),ink=scene['ink'],radius=scene['radius'],illustrated=illustrated,
-                quips=() if getattr(scene,'sticker',None) else getattr(scene,'quips',()))
+    package=getattr(scene,'_component',None)
+    if package is None:
+        # Legacy illustrations continue to display without any executable payload.
+        return dict(picture=scene.picture(mode) if isinstance(scene,Scene) else scene[mode],
+                    motion=svg_image('<svg xmlns="http://www.w3.org/2000/svg"/>'),skin={},
+                    ink=scene['ink'],radius=scene['radius'],illustrated=bool(scene.get('illustrated')),
+                    quips=getattr(scene,'quips',()))
+    with package.bind():
+        return package.load('theme_motion.py').layers(scene,mode,key)
 
 
 def archive_css(theme, *, annual=False):
-    from .theme_skins import ARCHIVE_CSS
-    scene=theme.get('decoration')
-    if not valid_scene(scene):
-        return ''
-    layer=layers(scene,theme['mode'],theme.get('accent','').removeprefix('plugin:'))
-    tokens=''.join(f'--skin-{k}:{v};' for k,v in layer['skin'].items())
-    opacity='.98' if layer['illustrated'] else '.67'
-    variables=(f':root{{{tokens}--moect-art-content:"";--moect-illustration:url("{layer["picture"]}");--moect-motion:url("{layer["motion"]}");'
-            f'--moect-opacity:{opacity};--moect-corner:{layer["radius"]}px;--moect-ink:{layer["ink"]}}}')
-    if annual:
-        return variables
-    return (variables+ARCHIVE_CSS+
-            'body::before{content:"";position:fixed;bottom:5vh;right:0;width:clamp(116px,14vw,280px);aspect-ratio:16/9;'
-            'pointer-events:none;z-index:0;opacity:.075;background:var(--moect-motion) center/contain no-repeat,var(--moect-illustration) no-repeat center/contain}'
-            '@media(min-width:1250px){html:not(.has-sidebar) body::before{opacity:var(--moect-opacity)}}'
-            '@media(min-width:1410px){.has-sidebar body::before{width:clamp(0px,calc((100% - var(--archive-width,850px) - var(--span,336px))/2 - 12px),280px);opacity:var(--moect-opacity)}}'
-            '@media print,(max-width:760px){body::before{display:none}}')
+    package=getattr(theme.get('decoration'),'_component',None)
+    if package is None: return ''
+    with package.bind():
+        return package.load('theme_motion.py').archive_css(theme,annual=annual)

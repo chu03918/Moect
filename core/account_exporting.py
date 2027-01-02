@@ -18,14 +18,15 @@ from .account_assets import StickerCatalog,MomentsCatalog,HASH,moment_selection,
 from .avatars import image_type
 from .media_preview import cached_media_file, cached_thumbnail, image_response, jpeg_thumbnail
 from .exporting import safe_name,clean
-from .resources import ResourceStore, IMAGE_VARIANT, best_images, thumbnail_candidate
+from .resources import AttachmentWriteError, ResourceStore, IMAGE_VARIANT, best_images, thumbnail_candidate
 from .sticker_cache import StickerCache
 from .media_codec import encrypted_media_variants,media_type,valid_image
 from .version import APP_NAME,VERSION
 from .sns_codec import sns_variants
 from .themes import archive_viewer_template,archive_theme
 from .inline_faces import ArchiveFaces
-from .paths import atomic_write_bytes
+from .paths import atomic_write_bytes, is_link
+from .moment_video import LocalVideos, mp4_info
 from .streaming import export_worker_limit, json_line, run_export_workers, write_archive_data
 from wx4 import WECHAT_TIME_ZONE
 
@@ -258,6 +259,7 @@ class MomentResources:
         self.source=None
         self.dat_lock=threading.Lock()
         self.index_lock=threading.Lock()
+        self.videos=LocalVideos()
         self.converting=threading.Condition()
         self.in_flight=set()
         self.converted=OrderedDict()
@@ -268,7 +270,11 @@ class MomentResources:
             except (OSError,ValueError):pass
 
     @staticmethod
-    def media_key(item):return hashlib.sha256(json.dumps(item,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    def media_key(item):
+        # Additional video matching hints must not invalidate existing previews.
+        if '_video' in item:
+            item={k:v for k,v in item.items() if k!='_video'}
+        return hashlib.sha256(json.dumps(item,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
     def fork(self, resources):
         resolver = MomentResources(resources, max_image_bytes=self.max_image_bytes)
@@ -296,18 +302,23 @@ class MomentResources:
             self.resources.keys.progress('正在查找本机朋友圈附件…')
             index={};account=Path(self.resources.data.account_dir()).resolve();cache=account/'cache'
             deadline=time.monotonic()+self.index_seconds if self.index_seconds is not None else float('inf')
-            if cache.is_dir():
-                for month in sorted(cache.iterdir(),reverse=True):
+            if cache.is_dir() and not is_link(cache):
+                try:months=sorted(cache.iterdir(),reverse=True)
+                except OSError:months=[]
+                for month in months:
                     if time.monotonic()>=deadline:break
-                    if not month.is_dir() or month.is_symlink():continue
+                    if not month.is_dir() or is_link(month):continue
                     base=month/'Sns'
-                    if not base.is_dir() or base.is_symlink():continue
+                    if not base.is_dir() or is_link(base):continue
                     for directory,dirs,files in os.walk(base,followlinks=False):
                         if time.monotonic()>=deadline:break
-                        self.resources.cancel();dirs[:]=[n for n in dirs if not (Path(directory)/n).is_symlink()]
+                        self.resources.cancel();dirs[:]=[n for n in dirs if not is_link(Path(directory)/n)]
+                        video_dir=self.wanted_hashes is None and 'video' in (part.lower() for part in Path(directory).relative_to(base).parts)
                         prefix=os.path.basename(directory).lower()
                         for name in files:
                             if time.monotonic()>=deadline:break
+                            if video_dir and not name.lower().endswith(('.jpg','.jpeg','.png','.webp')):
+                                self.videos.paths.append(Path(directory)/name)
                             stem=os.path.splitext(name)[0].lower()
                             stem=IMAGE_VARIANT.sub('',stem)
                             digest=stem if len(stem)==32 else prefix+stem
@@ -315,12 +326,12 @@ class MomentResources:
                             if self.wanted_hashes is not None and digest not in self.wanted_hashes:continue
                             if not HASH.fullmatch(digest):continue
                             p=Path(directory)/name
-                            if not p.is_symlink() and p.resolve().is_relative_to(account):
+                            if not is_link(p) and p.resolve().is_relative_to(account):
                                 index.setdefault(digest,[]).append(p)
             self.index=index
             return index
 
-    def local_candidates(self,hints):
+    def local_candidates(self,hints,*,video=False):
         if not hints.get('hashes'):return []
         index=(self.source or self)._local_index()
         result={}
@@ -329,15 +340,25 @@ class MomentResources:
                 thumbnail=thumbnail_candidate(path,hints,digest) or any('thumb' in part.lower() for part in path.parent.parts[-2:])
                 result[path]='thumbnail' if thumbnail else 'main'
         if len(result)<2:return list(result.items())
+        if video:
+            def size(path):
+                try:return path.stat().st_size
+                except OSError:return -1
+            return [(p,result[p]) for p in sorted(result,key=size,reverse=True)]
         return [(p,result[p]) for p in best_images(result, lambda path:result[path]=='thumbnail')]
 
     def convert(self,path,kind,hints):
         store=self.resources
-        self.last_failure={'status':'corrupt','reason':'image_decode_failed'}
+        self.last_failure={'status':'corrupt','reason':'video_decode_failed' if kind=='video' else 'image_decode_failed'}
         try:
             stat = path.stat()
-            if stat.st_size>(256*1024*1024 if kind=='video' else self.max_image_bytes):
+            if kind=='image' and stat.st_size>self.max_image_bytes:
                 self.last_failure={'status':'unsupported','reason':'file_too_large'};return None
+            if kind=='video' and stat.st_size>256*1024*1024:
+                # Plain MP4s are streamed from disk, never buffered in memory.
+                with path.open('rb') as stream:
+                    if stream.read(8)[4:]!=b'ftyp':
+                        self.last_failure={'status':'unsupported','reason':'file_too_large'};return None
             identity=(path,kind,bool(hints.get('animated')),stat.st_size,stat.st_mtime_ns,
                       tuple(hints.get('stream_keys',())),tuple(hints.get('keys',())))
             shared=self.source or self
@@ -352,7 +373,7 @@ class MomentResources:
                 shared.in_flight.add(identity)
             result=None
             try:
-                result=self._convert(path,kind,hints)
+                result=self._convert(path,kind,hints,stat)
                 return result
             finally:
                 with shared.converting:
@@ -366,7 +387,7 @@ class MomentResources:
         except ValueError:pass
         return None
 
-    def _convert(self,path,kind,hints):
+    def _convert(self,path,kind,hints,before):
         store=self.resources
         if kind=='video':
             with path.open('rb') as stream:signature=media_type(stream.read(32))
@@ -385,8 +406,18 @@ class MomentResources:
                         if not block:break
                         output.write(block)
                 path=target
+            with path.open('rb') as stream:
+                mp4=stream.read(8)[4:]==b'ftyp'
+            if mp4 and mp4_info(path) is None:
+                self.last_failure={'status':'corrupt','reason':'video_incomplete'}
+                return None
             result=store.codec.video(path,Path(store.tmp.name)/'sns-playback.mp4')
-            if result:return store._copy(result,'video',extension='.mp4',identity_source=original)
+            if result and (result==path or mp4_info(result) is not None):
+                after=original.stat()
+                if (after.st_size,after.st_mtime_ns,after.st_ino)!=(before.st_size,before.st_mtime_ns,before.st_ino):
+                    self.last_failure={'status':'corrupt','reason':'video_incomplete'}
+                    return None
+                return store._copy(result,'video',extension='.mp4',identity_source=original)
         else:
             raw=path.read_bytes()
             if raw.startswith((b'\x07\x08V1',b'\x07\x08V2')):
@@ -406,6 +437,17 @@ class MomentResources:
         cached=self.cached.get(self.media_key(item)) if self.cached else None
         photos = getattr(store.data, 'local_photos', None)
         thumbnails=[];failures=[]
+        matched=[]
+        if kind=='video' and item.get('_video'):
+            # A full-quality .tmp may coexist with a smaller playable .mp4.
+            # Prefer verified original bytes over either filenames or previews.
+            shared=self.source or self
+            shared._local_index()
+            matched=shared.videos.matches(item['_video'],store.cancel)
+            for path in matched:
+                resource=self.convert(path,kind,hints)
+                if resource:return {'kind':kind,'status':'available','resources':[resource]}
+                if self.last_failure:failures.append(dict(self.last_failure))
         if isinstance(cached,dict) and self.cache and isinstance(cached.get('resources'),list):
             copied=[]
             for resource in cached['resources']:
@@ -429,8 +471,11 @@ class MomentResources:
                         else:
                             media=media_type(stream.read(16))
                             if not media or not media[1].startswith('video/'):continue
-                    extension='.'+image_type(blob)[0] if kind=='image' else source.suffix
-                    result=store._copy(source,kind,blob,extension=extension)
+                    if kind=='video':
+                        result=self.convert(source,kind,hints)
+                        if not result and self.last_failure:failures.append(dict(self.last_failure))
+                    else:
+                        result=store._copy(source,kind,blob,extension='.'+image_type(blob)[0])
                 except (OSError,ValueError):
                     continue
                 if result:
@@ -439,8 +484,10 @@ class MomentResources:
             if copied:
                 details = {k:cached[k] for k in ('reason','diagnostics') if k in cached}
                 return {**details,'kind':kind,'status':cached.get('status','available'),'resources':copied}
-        for source,role in self.local_candidates(hints):
-            if role=='thumbnail':thumbnails.append(source);continue
+        for source,role in self.local_candidates(hints,video=kind=='video'):
+            if source in matched:continue
+            if role=='thumbnail' or kind=='video' and source.suffix.lower() in ('.jpg','.jpeg','.png','.webp'):
+                thumbnails.append(source);continue
             resource=self.convert(source,kind,hints)
             if resource:return {'kind':kind,'status':'available','resources':[resource]}
             if self.last_failure:failures.append(dict(self.last_failure))
@@ -594,6 +641,37 @@ def snapshot_image_months(archive, library, filters, dates, cancel):
     return months.rows()
 
 
+def _number_moment_media(folder, items, cancel):
+    """Number delivered media in the same order as the finished timeline."""
+    # Workers can share a converted file, even across batches. Only the first
+    # occurrence moves it. Later occurrences get independent, editable files.
+    first = {}
+    def publish(entries, directory=None):
+        for number, resource in enumerate(entries, 1):
+            cancel()
+            original = resource['path']
+            source = folder / original
+            target = folder / 'resources' / (directory or resource['kind']) / (str(number) + source.suffix)
+            try:
+                if directory and number == 1:
+                    target.parent.mkdir(exist_ok=True)
+                if os.path.lexists(target):
+                    raise FileExistsError(target)
+                if original in first:
+                    shutil.copyfile(first[original], target)
+                else:
+                    source.rename(target)
+                    first[original] = target
+            except OSError as exc:
+                raise AttachmentWriteError('朋友圈资源编号失败，请检查导出目录权限和剩余空间。') from exc
+            resource.update(path=target.relative_to(folder).as_posix(), name=target.name)
+
+    publish(r for post in items for r in post['resources'])
+    # Comment pictures must not interrupt the sequence of the author's gallery.
+    publish((r for post in items for comment in post.get('comments', ())
+             for r in comment.get('resources', ())), 'comment')
+
+
 def export_moments(archive,library,payload,folder,assets,progress,cancel,status):
     images=payload.get('includeImages',True);videos=payload.get('includeVideos',True)
     if not isinstance(images,bool) or not isinstance(videos,bool):raise ValueError('资源导出选项无效')
@@ -670,7 +748,9 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
                     state = result['status']
                     if state=='missing' and any(r.get('role')=='thumbnail' for r in result['resources']):
                         state = 'thumbnail'
-                    issue(result['kind'],state,f'第 {num} 项',item['create_time'],item['author_name'])
+                    label=f'第 {num} 项'
+                    if result.get('reason')=='video_incomplete':label+=' · 视频缓存不完整'
+                    issue(result['kind'],state,label,item['create_time'],item['author_name'])
             for result in post_media:
                 item['resources'].extend(result['resources']);item['media_status'].append(result['status'])
                 item['media_diagnostics'].append({k:result[k] for k in ('kind','status','reason','diagnostics') if k in result})
@@ -683,6 +763,8 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
             progress(count,total)
         data['resource_summary']=dict(resources.stats)
     data['items'].sort(key=lambda p:(p['create_time'],p['id']),reverse=True)
+    status('正在按朋友圈顺序编号…')
+    _number_moment_media(folder, data['items'], cancel)
     status('正在写入朋友圈归档…')
     cancel();write_collection(folder,assets,data,cancel)
     timestamps=[p['create_time'] for p in data['items'] if p['create_time']]

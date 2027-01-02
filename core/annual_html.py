@@ -5,7 +5,7 @@ from html import escape
 import json
 
 from .exporting import safe_name
-from .themes import archive_theme, theme_archive
+from .themes import archive_theme, theme_archive, festival_script
 
 
 _COMMON = ('year', 'mode', 'total', 'sent', 'received', 'unknown', 'characters', 'night',
@@ -21,11 +21,18 @@ def _freeze(stem, data, display):
 
 def snapshot(report):
     """Freeze only the report shown, excluding account IDs and navigational metadata."""
+    interval = report.get('range')
+    label = (f"最近一年（{interval['start']} 至 {interval['end']}）" if interval
+             else f"{report['year']}年")
     if report['mode'] == 'group':
-        stem = safe_name(f"{report['year']}年群聊年报 - {report['display']}")
+        stem = safe_name(f"{label}群聊年报 - {report['display']}")
         data = {key: report[key] for key in ('year', 'mode', 'total', 'pages', 'partialShards')}
+        if interval:
+            data['range'] = interval
         return _freeze(stem, data, report['display'])
     data = {key: report[key] for key in _COMMON}
+    if interval:
+        data['range'] = interval
     data.update(retained=report.get('retained', 0), partialShards=report.get('partialShards', 0))
     aliases = {}
 
@@ -53,8 +60,7 @@ def snapshot(report):
             data[field] = [item(row) for row in report[field]]
         data.update(nightFriend=item(report['nightFriend']), bestFriend=item(report['bestFriend']))
         data['bonds'] = {k: item(row) for k, row in report['bonds'].items()}
-    year = report['year']
-    stem = safe_name(f'{year}年双人年报 - {display}') if display else f'{year}年个人年报'
+    stem = safe_name(f'{label}双人年报 - {display}') if display else f'{label}个人年报'
     return _freeze(stem, data, display)
 
 
@@ -86,6 +92,8 @@ def render(folder, title, data, theme=None):
         raise ValueError('内置年报模板不完整，请检查软件文件。')
     theme = archive_theme(theme)
     skin = ' data-skin' if 'decoration' in theme else ''
+    # CSP authorizes the exact composed module, including the optional signed scene.
+    script += festival_script(theme, annual=True)
     digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode('ascii')
     return f"""<!doctype html>
 <html lang="zh-CN">

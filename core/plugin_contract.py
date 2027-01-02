@@ -1,4 +1,4 @@
-"""Host-owned capabilities. Catalogs choose recipes, never code or arbitrary permissions."""
+"""Catalog metadata never grants native execution. The code signer is independent."""
 import json
 import re
 from .plugin_spec import validate_version, validate_compatibility, _unique
@@ -18,6 +18,7 @@ PERMISSIONS = {
     'voice': ['本地语音转写'],
     'bge': ['本地检索'],
     'theme': [],
+    'tool': ['独立工具', '本机运行'],
 }
 
 def check_identity(key, kind):
@@ -60,6 +61,9 @@ def validate_recipe(kind, raw):
                     or not task[0].isprintable() or len(task[0])>12 or len(task[1])>4096 or task[0] in names):
                 raise ValueError('请检查 AI 插件的任务名称和说明。')
             names.add(task[0])
+    elif kind=='tool':
+        if set(data)!={'settings'} or not isinstance(data['settings'],dict):
+            raise ValueError('请检查工具插件参数。')
     elif kind=='media':
         intervals=data.get('intervals')
         if (set(data)!={'intervals','defaultInterval'} or not isinstance(intervals,list)

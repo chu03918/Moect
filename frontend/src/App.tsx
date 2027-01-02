@@ -1,3 +1,4 @@
+import {useScene} from './ExtensionPanel'
 import {BookOpen,FolderHeart,Search} from 'lucide-react'
 import {ConversationTools} from './ConversationTools'
 import {DiscoveryDialog} from './DiscoveryDialog'
@@ -9,7 +10,7 @@ import {SchedulePage} from './SchedulePage'
 import {AnnualPage} from './AnnualPage'
 import {SettingsPage} from './SettingsPage'
 import {RestoreCacheButton} from './StoragePage'
-import {PluginsPage,notifyPluginChanges,pluginUpdate,voiceEnabled,type Plugin} from './PluginsPage'
+import {PluginsPage,notifyPluginChanges,pluginUpdate,themeSelection,voiceEnabled,type Plugin} from './PluginsPage'
 import {useArtwork,artStyle,ThemeCompanion} from './PluginPass'
 import {AboutPage} from './AboutPage'
 import {FavoritesPage} from './FavoritesPage'
@@ -137,7 +138,7 @@ export function App(){
     // A plugin can change the active palette or remove it. Preserve explicit
     // appearance changes while an animation or a settings request is in flight.
     const syncPalette=current&&(current.accent?.startsWith('plugin:')||data.accent?.startsWith('plugin:'))&&!appearanceBusy.current&&
-      data.theme===current.theme&&(data.accent===current.accent||current.plus?.active!==data.plus?.active||current.plus?.offerUntil!==data.plus?.offerUntil||current.plus?.revision!==data.plus?.revision||!data.accents?.some((a:any)=>a.id===current.accent))
+      data.theme===current.theme&&(data.accent===current.accent||current.plus?.active!==data.plus?.active||current.plus?.offerUntil!==data.plus?.offerUntil||current.plus?.revision!==data.plus?.revision||current.plus?.decoration!==data.plus?.decoration||!data.accents?.some((a:any)=>a.id===current.accent))
     if(current&&!syncPalette)data=appearanceOnly
       ? {...current,theme:data.theme,accent:data.accent,appearance:data.appearance,plus:data.plus??current.plus}
       : {...data,theme:current.theme,accent:current.accent,appearance:current.appearance}
@@ -451,9 +452,12 @@ export function App(){
   const {openIncremental,dialog:incrementalDialog}=useIncrementalExport(!!state?.library&&!state.library.demo,()=>{setTab('tasks');void refresh()})
   const plugins:Plugin[]=state?.plugins||[]
   const dark=state?.theme==='dark'
-  const appArt=useArtwork(state?.plus?.decoration,dark,true)
-  const sameArt=state?.plus?.annualArt===state?.plus?.decoration
-  const reportArt=useArtwork(sameArt?'':state?.plus?.annualArt,dark)
+  const desktopTheme=themeSelection(plugins,state?.plus?.decoration)
+  const reportTheme=themeSelection(plugins,state?.plus?.annualArt)
+  const appArt=useArtwork(desktopTheme.art,dark,true,!desktopTheme.scene)
+  useScene(sidebar&&!startupFailed&&appArt?desktopTheme.scene:undefined,dark,'app')
+  const sameArt=reportTheme.art===desktopTheme.art
+  const reportArt=useArtwork(sameArt?'':reportTheme.art,dark,false,!reportTheme.scene)
   const scheduled=!!state?.schedule_enabled
   useEffect(()=>{if(tab==='schedule'&&!scheduled)setTab('overview')},[tab,scheduled])
   const annual=state?.annual_enabled===true||state?.group_annual_enabled===true
@@ -493,11 +497,11 @@ export function App(){
   {tab==='schedule'&&scheduled&&<SchedulePage key={state.schedule_source||state.session_scope||'none'} state={state} sessions={sessions}
     groups={groups} friends={friends} recentActivityMap={recent} taskStatsMap={taskStats} onTasks={()=>setTab('tasks')}/>}
   {tab==='tasks'&&<TasksPage tasks={tasks} onAction={(action,id)=>void nativeAction(action,{id})} onDelete={deleteTask} onChanged={update} onIncremental={openIncremental}/>}
-  {tab==='annual'&&annual&&<AnnualPage style={artStyle((sameArt?appArt:reportArt)?.style,state.plus?.annualColors)} personalEnabled={!!state.annual_enabled} groupEnabled={!!state.group_annual_enabled} key={[state.session_scope,state.library?.data_revision,state.hidden_session_count].join(':')}
+  {tab==='annual'&&annual&&<AnnualPage sceneId={reportTheme.scene} dark={dark} style={artStyle((sameArt?appArt:reportArt)?.style,state.plus?.annualColors)} personalEnabled={!!state.annual_enabled} groupEnabled={!!state.group_annual_enabled} key={[state.session_scope,state.library?.data_revision,state.hidden_session_count].join(':')}
     scope={state.session_scope} onConnect={openConnect} onSaved={refresh}
-    onPreview={(id,year,day)=>sessions.some(s=>s.username===id)?showPreview(id,undefined,{start:(day||year+'-01-01')+'T00:00',end:(day||year+'-12-31')+'T23:59'}):toast.error('当前会话不可用，请刷新后重试')}
-    onExport={(id,year)=>sessions.some(s=>s.username===id)?chooseItems([id],{start:year+'-01-01T00:00',end:year+'-12-31T23:59'}):toast.error('当前会话不可用，请刷新后重试')}/>}
-  {tab==='plugins'&&<PluginsPage checkUpdate={event=>checkUpdate.current?.(event)} scheduleEnabled={scheduled} plugins={plugins} pass={state.plus} accent={state.accent} scope={state.session_scope}
+    onPreview={(id,filter)=>sessions.some(s=>s.username===id)?showPreview(id,undefined,filter):toast.error('当前会话不可用，请刷新后重试')}
+    onExport={(id,filter)=>sessions.some(s=>s.username===id)?chooseItems([id],filter):toast.error('当前会话不可用，请刷新后重试')}/>}
+  {tab==='plugins'&&<PluginsPage onOpenBuiltin={tab=>setTab(tab)} checkUpdate={event=>checkUpdate.current?.(event)} scheduleEnabled={scheduled} plugins={plugins} pass={state.plus} accent={state.accent} scope={state.session_scope}
     onAppearance={async()=>{update(await call('state'),true);await refresh()}} annualEnabled={!!state.annual_enabled} groupEnabled={!!state.group_annual_enabled}
     onAnnualSaved={(enabled,group)=>update({...stateRef.current,annual_enabled:enabled,group_annual_enabled:group})} onChanged={refresh} onAction={nativeAction}/>}
   {tab==='settings'&&<SettingsPage state={state} changingAppearance={changingAppearance} onTheme={theme} onAccent={accent} onAction={action=>void nativeAction(action)} onConnect={openConnect} onImport={importArchive} onShowHidden={showList} onDemo={demo} onTutorial={onboarding.show} mcpTutorialOpen={mcpTutorialOpen} onMcpTutorialChange={setMcpTutorialOpen} onStorageChanged={refresh} onError={report}/> }

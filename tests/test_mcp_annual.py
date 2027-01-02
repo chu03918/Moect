@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from importlib.util import find_spec
 from unittest.mock import patch
 
 from core import annual, mcp_annual
@@ -32,7 +33,10 @@ class MCPAnnualTests(unittest.TestCase):
         forbidden = AssertionError('report must stay within authorized rows and skip rendering/media')
         for obj, method in ((self.archive,'sessions'), (self.archive.avatars,'blob')):
             self.enterContext(patch.object(obj,method,side_effect=forbidden))
-        for name in ('core.annual_group._assets','core.group_report.render.render_html','socket.create_connection'):
+        forbidden = ['core.annual_group._assets','socket.create_connection']
+        if find_spec('core.group_report') is not None:
+            forbidden.append('core.group_report.render.render_html')
+        for name in forbidden:
             self.enterContext(patch(name,side_effect=forbidden))
 
     def tearDown(self):
@@ -60,6 +64,7 @@ class MCPAnnualTests(unittest.TestCase):
         self.assertEqual(pair['pair']['mutualDays'], 1)
         self.assertEqual(self.call('pair','friend',year=2021)['total'], 0)
 
+    @unittest.skipUnless(find_spec('core.group_report') is not None, 'Optional group engine not present')
     def test_phrases_are_opt_in_and_only_available_for_group_reports(self):
         group = self.call('group', SESSION)
         self.assertEqual((group['total'],group['overview']['people']), (7,2))

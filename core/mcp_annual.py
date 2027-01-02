@@ -37,7 +37,7 @@ def _group(data, year, mode, phrases):
 
 def report(archive, sessions, mode, year, session_id=None, phrases=False):
     """Use the same UTC+8 stream and classifiers as the app, without rendering or saving."""
-    kind, year = annual._selection(dict(mode='group' if mode == 'timeline' else mode, year=year))
+    kind, period = annual._selection(dict(mode='group' if mode == 'timeline' else mode, year=year, rolling=year == 0))
     if type(phrases) is not bool:
         raise ValueError('短语选项必须为布尔值。')
     if kind != 'personal' and not session_id:
@@ -59,12 +59,14 @@ def report(archive, sessions, mode, year, session_id=None, phrases=False):
         raise ValueError('当前会话不可用或与年报类型不符。')
     if kind == 'group':
         enabled = mode == 'group' and phrases
-        data = annual_group.group_stats(archive, selected[0], year, annual._bounds(year), check, enabled)
+        data = annual_group.group_stats(archive, selected[0], period, check, enabled)
         result = _group(data, year, mode, enabled)
     else:
-        with closing(annual._streams(archive, selected, year, check)) as streams:
-            result = annual_stats.build_report(year, streams, mode)
+        with closing(annual._streams(archive, selected, period, check)) as streams:
+            result = annual_stats.build_report(period, streams, mode)
         if kind == 'pair':
             result.update(display=selected[0]['display'], partyOrder=['我', '对方'])
+    if not period.year:
+        result.setdefault('range', {}).update(period.info)
     result['timeZone'] = 'UTC+08:00'
     return _public(result)

@@ -130,7 +130,7 @@ def register(server, access, date_range, read_only):
     @server.tool(annotations=read_only)
     def annual_report(mode: Literal['personal','pair','group','timeline'], year: int, session_id: ID | None = None,
                       phrases: bool = False, revision: Rev | None = None) -> dict[str, Any]:
-        """按北京时间读取已启用的个人、双人、群聊年报或群时间线。除个人外须指定会话。群原文短语默认关闭。"""
+        """按北京时间读取已启用的个人、双人、群聊年报或群时间线。year=0 表示从当前时刻倒推一年，其他年份按自然年统计。除个人外须指定会话。群原文短语默认关闭。"""
         with access(revision, [session_id] if session_id else None) as view:
             group = mode in ('group','timeline')
             if not view.library['group_annual' if group else 'annual']:

@@ -125,8 +125,8 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
         scope: chat.scope,
         peer: {chatType: chat.type === 'group' ? 2 : 1, peerUid: chat.id}, page, limit: filter.anchor===undefined?50:200,
         filter: {
-          startTime: filter.start ? Date.parse(filter.start + ':00+08:00') : 0,
-          endTime: filter.end ? Date.parse(filter.end + ':59.999+08:00') : 0,
+          startTime: filter.start ? Date.parse(filter.start + (filter.start.length===16 ? ':00' : '') + '+08:00') : 0,
+          endTime: filter.end ? Date.parse(filter.end + (filter.end.length===16 ? ':59' : '') + '.999+08:00') : 0,
           query: filter.query ?? '',
           ...(filter.senderIds?.length ? {senderIds:filter.senderIds,excludeSenders:!!filter.excludeSenders} : {}),
         },

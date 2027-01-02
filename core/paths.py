@@ -1,7 +1,6 @@
 """Moect storage, with compatibility for an existing pre-rename installation."""
 import os
 import stat
-import tempfile
 import uuid
 from pathlib import Path
 
@@ -42,10 +41,38 @@ def is_link_stat(info):
                                             & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
 
 
+def _has_saved_binding(root):
+    folder = root/'entitlements'
+    if is_link(root) or is_link(folder):
+        return False
+    try:
+        for name in ('device.bin', 'pass.json'):
+            info = (folder/name).lstat()
+            if is_link_stat(info) or not stat.S_ISREG(info.st_mode) or not info.st_size:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def app_data_root():
-    local=Path(os.environ.get('LOCALAPPDATA',tempfile.gettempdir()))
-    current=local/'Moect'
-    legacy=local/'WeChatExporter'
-    if (current/'config.json').is_file():return current
-    if (legacy/'config.json').is_file():return legacy
+    # Portable and installed builds share the Windows user's persistent profile.
+    local = Path(os.environ.get('LOCALAPPDATA', ''))
+    if not local.is_absolute():
+        local = Path.home()/'AppData'/'Local'
+    current = local/'Moect'
+    legacy = local/'WeChatExporter'
+    if (current/'config.json').is_file():
+        return current
+    if (legacy/'config.json').is_file():
+        return legacy
+    # A reset may have removed only the old profile's settings. Reuse the whole
+    # profile without copying credentials or overriding an existing identity.
+    try:
+        (current/'entitlements').lstat()
+    except FileNotFoundError:
+        if _has_saved_binding(legacy):
+            return legacy
+    except OSError:
+        pass
     return current

@@ -3,7 +3,6 @@ import base64
 import hashlib
 import io
 import itertools
-import math
 import re
 import sqlite3
 import threading
@@ -16,6 +15,7 @@ from wx4 import WECHAT_TIME_ZONE
 from wx4.message_schema import message_table
 from wx4.reader import Wx4Data
 
+from .annual_period import AnnualPeriod
 from .demo import DemoArchive
 from .export_options import is_system_message
 
@@ -68,19 +68,19 @@ def _private(session):
     return not session['is_group'] and not session.get('retained')
 
 
-def _bounds(year):
-    return dict(start=_start(year), end=math.nextafter(_start(year + 1), -math.inf))
-
-
-def _years(archive, uid, check, event_years=None):
+def _years(archive, uid, check, event_years=None, recent=None):
+    # Check the optional trailing interval in the same metadata scan. Its two
+    # partial months must not make older or future conversations selectable.
+    lower, upper = (recent['start'], recent['end']) if recent else (0, -1)
     if isinstance(archive, DemoArchive):
         years = set()
         for row in archive.messages(uid, cancel=check):
             year = datetime.fromtimestamp(row['create_time'], WECHAT_TIME_ZONE).year
-            if not is_system_message(row):
-                years.add(year)
-            elif event_years is not None:
-                event_years.add(year)
+            target = event_years if is_system_message(row) else years
+            if target is not None:
+                target.add(year)
+                if lower <= row['create_time'] <= upper:
+                    target.add(0)
         return years
     data = archive.data
     result, ambiguous = set(), set()
@@ -97,21 +97,23 @@ def _years(archive, uid, check, event_years=None):
                                                'unixepoch', '+8 hours') AS INTEGER),
                          CASE WHEN (local_type & 4294967295) IN (10000, 10002) THEN -1
                               WHEN (local_type & 4294967295) IN (1, 3, 34, 42, 43, 47, 48, 50, 62, 11000)
-                              THEN 1 ELSE 0 END
+                              THEN 1 ELSE 0 END,
+                         create_time BETWEEN ? AND ?
                   FROM {source}
                   WHERE typeof(create_time) IN ('integer', 'real')
                     AND create_time >= ? AND create_time < ?"""
-        with closing(db.execute(sql, (_start(FIRST_YEAR), _start(END_YEAR)))) as cursor:
-            for year, ordinary in cursor:
-                if ordinary == -1:
-                    if event_years is not None:
-                        event_years.add(year)
-                else:
-                    (result if ordinary else ambiguous).add(year)
+        with closing(db.execute(sql, (lower, upper, _start(FIRST_YEAR), _start(END_YEAR)))) as cursor:
+            for year, ordinary, in_range in cursor:
+                target = event_years if ordinary == -1 else result if ordinary else ambiguous
+                if target is not None:
+                    target.add(year)
+                    if in_range:
+                        target.add(0)
     # An app message can be a system pat or a real media card. For years
     # containing only ambiguous rows, stop at the first countable message.
     for year in ambiguous - result:
-        with closing(_messages(archive, uid, _bounds(year), check)) as messages:
+        bounds = AnnualPeriod.calendar(year).bounds if year else recent
+        with closing(_messages(archive, uid, bounds, check)) as messages:
             if next(messages, None) is not None:
                 result.add(year)
     return result
@@ -149,8 +151,8 @@ def _messages(archive, uid, bounds, check):
             yield row
 
 
-def _streams(archive, sessions, year, check):
-    bounds = _bounds(year)
+def _streams(archive, sessions, period, check):
+    bounds = period.bounds
     for session in sessions:
         check()
         with closing(_messages(archive, session['username'], bounds, check)) as messages:
@@ -166,11 +168,13 @@ def _request_id(payload):
 
 def _selection(payload):
     mode, year = payload.get('mode'), payload.get('year')
-    if type(year) is not int or not FIRST_YEAR <= year < END_YEAR:
+    rolling = payload.get('rolling', False)
+    if type(year) is not int or type(rolling) is not bool or not (
+            year == 0 if rolling else FIRST_YEAR <= year < END_YEAR):
         raise ValueError('年度报告年份无效。')
     if mode not in ('personal', 'pair', 'group'):
         raise ValueError('年度报告类型无效。')
-    return mode, year
+    return mode, AnnualPeriod.rolling() if rolling else AnnualPeriod.calendar(year)
 
 
 def _poster(url):
@@ -370,6 +374,8 @@ class AnnualReports:
     def options(self, payload):
         with self._read(payload) as (archive, sessions, check):
             years, friends, groups = set(), [], []
+            rolling = AnnualPeriod.rolling() if payload.get('includeRolling') is True else None
+            recent = rolling.bounds if rolling else None
             personal = self.service.config['annual_enabled']
             group = self.service.plugins.group_enabled
             for session in sessions:
@@ -377,7 +383,7 @@ class AnnualReports:
                     continue
                 uid = session['username']
                 event_years = set() if group and session['is_group'] else None
-                available = _years(archive, uid, check, event_years)
+                available = _years(archive, uid, check, event_years, recent)
                 if personal:
                     years.update(available)
                 if event_years:
@@ -389,12 +395,14 @@ class AnnualReports:
                     target.append(dict(username=uid, display=session['display'],
                                        years=sorted(available, reverse=True)))
             choices = dict(years=sorted(years, reverse=True), friends=friends)
+            if rolling:
+                choices['rolling'] = rolling.info
             if group and self.service.plugins.group_enabled:
                 choices['groups'] = groups
             return choices
 
     def report(self, payload):
-        mode, year = _selection(payload)
+        mode, period = _selection(payload)
         uid = payload.get('session')
         group = mode == 'group'
         if mode != 'personal' and (not isinstance(uid, str) or not uid):
@@ -408,11 +416,13 @@ class AnnualReports:
             check(True)
             if group:
                 from .annual_group import build_group
-                result = build_group(archive, sessions[0], year, _bounds(year), check, self.service.assets)
+                result = build_group(archive, sessions[0], period, check, self.service.assets)
             else:
                 from .annual_stats import build_report
-                with closing(_streams(archive, sessions, year, check)) as streams:
-                    result = build_report(year, streams, mode)
+                with closing(_streams(archive, sessions, period, check)) as streams:
+                    result = build_report(period, streams, mode)
+            if not period.year:
+                result['range'] = period.info
             if result.get('total') or result.get('hasEvents'):
                 if not group:
                     # Local UI only. The offline snapshot and MCP do not receive this map.

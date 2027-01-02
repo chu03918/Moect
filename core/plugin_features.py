@@ -9,8 +9,13 @@ def remember_accent(service):
     value=service.config.get('accent')
     if not isinstance(value,str) or not value.startswith('plugin:plus-'):
         return False
+    # Read-only helpers can start before the first desktop migration. They
+    # use the base palette and must not persist it over the user's preference.
+    if not getattr(getattr(service,'_config_file',None),'writer',None):
+        return True
     key=value[7:]
-    return key in service.plugins.decorations and service.plugins.states[key]['enabled']
+    return (key in service.plugins.migrated or key in service.plugins._migration_pending or
+            key in service.plugins.decorations and service.plugins.states[key]['enabled'])
 
 
 def base_accent(service):
@@ -55,7 +60,11 @@ def art_id(service,accent):
 
 def state(service):
     manager=service.plugins
+    from .annual_group import available
     access=manager.access.snapshot()
+    access['groupAvailable']=available()
+    if not access['groupAvailable']:
+        access['freePluginIds']=[k for k in access['freePluginIds'] if k!=plus_catalog.access.GROUP_REPORT]
     names = []
     for key in access['freePluginIds']:
         if key == plus_catalog.access.GROUP_REPORT:
@@ -75,6 +84,8 @@ def state(service):
         annual_colors=palette(service.config['theme'],annual,manager.accents())
     results = manager.check_results.values()
     return dict(access,revision=manager.plus_revision,checking=bool(manager.pending),checkedAt=manager.checked_at,
+                catalogState=manager.catalog_state, migratedIds=sorted(manager.migrated), migrationIssue=manager.migration_issue,
+                awaitingMigration=len(manager._migration_pending-manager._migration_blocked),
                 refreshOK=bool(results) and all(results),refreshPartial=any(results) and not all(results),voice=voice,
                 pluginFailure=manager.failure,annualColors=annual_colors,annualArt=art_id(service,annual),
                 styles={target:service.config.get(target+'_style',DEFAULT) for target in ('archive','annual')},
@@ -83,21 +94,23 @@ def state(service):
 
 def call(service, action, payload):
     manager=service.plugins
+    from . import premium_runtime
+    if action=='plus_component':
+        return premium_runtime.frontend(service,payload.get('id'))
     if action in ('plus_activate','plus_verify','plus_release'):
         result=manager.access.call(action[5:],payload)
         if result.get('active') and (manager.plus_revision<0 or manager.check_results.get(plus_catalog.CHANNEL) is False):
             call(service,'plus_refresh',{})
         return result
     if action in ('plus_credentials','plus_clear_credentials'):
-        from .assistant import keys
         if action=='plus_clear_credentials' and payload.get('confirm') is not True:
             raise ValueError('请确认清除本机的模型密钥。')
-        return keys(service, action=='plus_clear_credentials')
+        return premium_runtime.credentials(service, action=='plus_clear_credentials')
     if action=='plus_swatches':
         # Public stills come from checked publisher receipts, never from private files.
         with service.lock:
-            return {key:'data:image/webp;base64,'+spec['thumbnail'] for key,spec in manager.plus_catalog.items()
-                    if 'thumbnail' in spec}
+            return {key:'data:image/webp;base64,'+spec['thumbnail'] for key,spec in {**manager.active, **manager.plus_catalog}.items()
+                    if 'thumbnail' in spec and spec.get('paid')}
     if action=='plus_art':
         from .theme_art import layers
         with service.lock:
@@ -155,5 +168,4 @@ def call(service, action, payload):
         with service.lock:
             service._save_changes(archive_style=DEFAULT,annual_style=DEFAULT)
         return {'ok':True}
-    from . import assistant
-    return assistant.call(service,action,payload)
+    return premium_runtime.dispatch(service,action,payload)

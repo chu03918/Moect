@@ -48,7 +48,8 @@ LOCKED = '请先在「插件」中激活本机或联网验证授权。'
 UNREACHABLE = '暂时连不上授权服务，请检查网络和系统时间后重试。'
 CERTIFICATE_ERROR = '无法验证授权服务的安全证书。请同步系统时间并更新系统根证书后重试。'
 REPLACED = '此设备已解绑、授权已转移或卡密已停用。插件仍保存在本机。'
-BAD_FILE = '无法读取本机授权，请重新输入原卡密。'
+BAD_FILE = '无法读取本机授权，请检查设备凭证和当前系统账户。'
+DEVICE_BUSY = '本机凭证暂不可读。请解锁系统钥匙串或检查文件权限后重试，原凭证已保留。'
 
 
 def _b64(raw):
@@ -134,7 +135,7 @@ def store_url(value):
 
 
 @contextlib.contextmanager
-def request(action, packet=None, start=0, *, revision=-1):
+def request(action, packet=None, start=0, *, revision=-1, end=None):
     # No automatic redirects, cookies, query credentials or client-side static download links.
     timeout = 15 if action == 'download' else 9
     connection = https(HOST, timeout=timeout)
@@ -156,10 +157,13 @@ def request(action, packet=None, start=0, *, revision=-1):
             connection = http.client.HTTPSConnection(HOST, timeout=timeout, context=context)
             connection.connect()
         headers={'Content-Type':'application/json','Accept-Encoding':'identity','User-Agent':'Moect-Plugins/1'}
+        if action in ('catalog','download'):
+            headers['X-Moect-Runtime']='2'
         if action=='catalog' and revision>=0:
-            headers['If-None-Match']=f'W/"moect-v1-{revision}"'
-        if start:
-            headers['Range']=f'bytes={start}-'
+            headers['If-None-Match']=f'W/"moect-v2-{revision}"'
+        ranged = bool(start or end is not None)
+        if ranged:
+            headers['Range']=f'bytes={start}-' + (str(end) if end is not None else '')
         connection.request('POST' if packet else 'GET', PREFIX+action,
                            json.dumps(packet).encode() if packet else None,headers)
         with connection.getresponse() as response:
@@ -169,7 +173,7 @@ def request(action, packet=None, start=0, *, revision=-1):
                 raise ValueError('操作过于频繁，请稍后再试。')
             unchanged=(action=='catalog' and revision>=0 and response.status==304
                        and response.getheader('ETag')==headers['If-None-Match'])
-            if response.status!=200 and not (start and response.status==206) and not unchanged:
+            if response.status!=200 and not (ranged and response.status==206) and not unchanged:
                 raise ValueError(UNREACHABLE)
             yield response
     except InterruptedError:
@@ -188,7 +192,9 @@ class Access:
         self._key = None
         self._operation = threading.Lock()
         self._stop = threading.Event()
+        self._retry = threading.Event()
         self._heartbeat = None
+        self.on_change = None
         self.lease = {}
         self.message = ''
         self.online = False
@@ -198,13 +204,27 @@ class Access:
         self._server_clock = self._restore_clock()
         self._clock_lock = threading.Lock()
         self._monotonic_limit = 0
+        self._restore_saved()
+
+    def _restore_saved(self):
         path = self.path/'pass.json'
-        if path.exists():
-            try:
-                self._key = _device(self.path/'device.bin',False)
-                self._accept(json.loads(_read(path)),persist=False)
-            except (ValueError,KeyError,TypeError,OSError,ImportError,RecursionError):
-                self.message = BAD_FILE
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            self.message = ''
+            return
+        except OSError:
+            self.message = DEVICE_BUSY
+            return
+        try:
+            self._key = _device(self.path/'device.bin',False)
+            self._accept(json.loads(_read(path)),persist=False)
+        except FileNotFoundError:
+            self.message = BAD_FILE
+        except (OSError,ImportError):
+            self.message = DEVICE_BUSY
+        except (ValueError,KeyError,TypeError,RecursionError):
+            self.message = BAD_FILE if self._key else DEVICE_BUSY
 
     @property
     def device(self):
@@ -286,10 +306,10 @@ class Access:
         lease = self.lease
         active = self.active
         offer = self.offer if self.offer_active else Offer()
-        notice = self.message or ('离线凭证已过期，请联网验证。' if lease and not active else '')
+        notice = self.message or ('已保留本机授权，联网后自动续验，无需重新输入卡密。' if lease and not active else '')
         if not (active or notice or self._server_clock) and self.offer.ids and time.time() < self.offer.end:
             notice = '限免时间需联网校准，请检查系统时间后刷新插件目录。'
-        return {'active':active, 'bound':bool(lease), 'tail':lease.get('tail',''),
+        return {'active':active, 'bound':bool(lease), 'retryRead':self.message==DEVICE_BUSY, 'tail':lease.get('tail',''),
                 'until':lease.get('until',0),'online':self.online and active,
                 'notice':notice,
                 'store':self.store,'offerFrom':offer.start, 'offerUntil':offer.end,
@@ -343,10 +363,23 @@ class Access:
         return msg,envelope
 
     def call(self, action, payload):
+        try:
+            return self._call(action, payload)
+        finally:
+            # Notify outside the network lock, including a rejected heartbeat.
+            if self.on_change:
+                self.on_change()
+
+    def _call(self, action, payload):
         if action not in ('activate','verify','release'):
             raise ValueError('不支持的授权操作。')
         with self._operation:
             extra = {}
+            if action=='verify' and not self.lease and self.message in (DEVICE_BUSY,BAD_FILE):
+                self._restore_saved()
+                if not self.lease:
+                    raise ValueError(self.message or BAD_FILE)
+                self.watch(False)
             if action=='activate':
                 card = re.sub(r'[\s-]+','',str(payload.get('card',''))[:120]).upper()
                 if not re.fullmatch('MOE[A-Z2-7]{28}',card):
@@ -357,14 +390,15 @@ class Access:
                 if not self._key:
                     try:
                         path=self.path/'device.bin'
-                        if path.is_file():
-                            # Reuse the same installation identity after a voluntary unbind.
-                            with contextlib.suppress(OSError,ValueError,ImportError):
-                                self._key=_device(path,False)
-                        if not self._key:
+                        try:
+                            path.lstat()
+                        except FileNotFoundError:
                             self._key=_device(path,True)
-                    except (OSError,ImportError) as exc:
-                        raise ValueError('无法保存设备凭证，请检查本机权限。') from exc
+                        else:
+                            # A locked keychain or an inaccessible file is not a new device.
+                            self._key=_device(path,False)
+                    except (OSError,ImportError,ValueError) as exc:
+                        raise ValueError(DEVICE_BUSY) from exc
             nonce,packet = self._packet(action, **extra)
             try:
                 with request(action,packet) as res:
@@ -389,8 +423,12 @@ class Access:
             def run():
                 initial = immediate
                 while not self._stop.is_set():
-                    if not initial and self._stop.wait(300):
-                        return
+                    if not initial:
+                        # A bound but expired device needs renewal, not a new activation.
+                        self._retry.wait(30 if self.lease and not self.active else 300)
+                        self._retry.clear()
+                        if self._stop.is_set():
+                            return
                     initial = False
                     if self.lease:
                         try:
@@ -400,10 +438,15 @@ class Access:
             self._heartbeat = threading.Thread(target=run,name='moect-entitlement',daemon=True)
             self._heartbeat.start()
 
+    def retry_verification(self):
+        if self.lease and not self.active and self._heartbeat and not self._operation.locked():
+            self._retry.set()
+
     def close(self):
         if not self._stop.is_set() and self.offer.ids:
             self._offer_now(closing=True)
         self._stop.set()
+        self._retry.set()
 
     def partials(self):
         """Only owned, regular, single-link download fragments. Never traverse credentials."""
@@ -427,6 +470,36 @@ class Access:
         name=spec['sha256']+'.part'
         return next((info.st_size for path,info in self.partials()
                      if path.name==name and info.st_size<spec['size']),0)
+
+    @contextlib.contextmanager
+    def download_response(self, spec, start=0, end=None):
+        """Authorize both full packages and bounded model ranges with fresh nonces."""
+        key = spec['id']
+        for retry in range(2):
+            with self._operation:
+                self.require(key)
+                if self.active:
+                    nonce,packet=self._packet('download',id=key,sha256=spec['sha256'])
+                    session=self.lease
+                else:
+                    nonce,session=None,None
+                    packet={'offer':'new-year' if key=='plus-dawn' else 'limited','id':key,'sha256':spec['sha256']}
+            options = {} if end is None else {'end':end}
+            with request('download',packet,start,**options) as res:
+                if not res.getheader('Content-Type','').startswith('application/json'):
+                    yield res
+                    return
+                try:
+                    with self._operation:
+                        if session and session is self.lease:
+                            self._response(res,nonce)
+                        if session and not self.active and self.allows(key) and not retry:
+                            continue
+                finally:
+                    if session and not self.lease and self.on_change:
+                        self.on_change()
+                self.require(key)
+                raise ValueError(DOWNLOAD_CHANGED)
 
     def download(self,spec,dest,step,report=None):
         key=spec['id']
@@ -454,24 +527,8 @@ class Access:
                 partial.unlink()
                 start=0
             report(start, bool(attempt))
-            with self._operation:
-                self.require(key)
-                if self.active:
-                    nonce,packet=self._packet('download',id=key,sha256=spec['sha256'])
-                    session=self.lease
-                else:
-                    nonce,session=None,None
-                    packet={'offer':'new-year' if key=='plus-dawn' else 'limited','id':key,'sha256':spec['sha256']}
             try:
-                with request('download',packet,start) as res:
-                    if res.getheader('Content-Type','').startswith('application/json'):
-                        with self._operation:
-                            if session and session is self.lease:
-                                self._response(res,nonce)
-                            if session and not self.active and self.allows(key) and attempt<2:
-                                continue
-                        self.require(key)
-                        raise ValueError(DOWNLOAD_CHANGED)
+                with self.download_response(spec,start) as res:
                     if res.status==200:
                         if start:
                             report(0)

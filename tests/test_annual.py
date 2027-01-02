@@ -21,7 +21,7 @@ from wx4 import WECHAT_TIME_ZONE
 from wx4.reader import Wx4Data
 
 
-def describe_streams(year, sessions, mode):
+def describe_streams(period, sessions, mode):
     result = {}
     assert iter(sessions) is sessions
     for session, rows in sessions:
@@ -37,7 +37,7 @@ def describe_streams(year, sessions, mode):
         assert timestamps == sorted(timestamps)
         if timestamps:
             result[session['username']] = dict(times=timestamps, directions=directions, chars=chars)
-    return dict(mode=mode, year=year, chats=result)
+    return dict(mode=mode, year=period.year, chats=result)
 
 
 def start(year):

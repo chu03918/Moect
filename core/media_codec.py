@@ -604,7 +604,8 @@ class MediaCodec:
             supported=bool(re.search(r'Video:\s*h264\b[^\r\n]*\byuv420p(?:\(|,|\s)',info)) and (not re.search(r'Audio:',info) or bool(re.search(r'Audio:\s*aac\b',info)))
             if supported and head[4:8]==b'ftyp':return source
             code,_=self._run(['-protocol_whitelist','file,pipe','-i',str(source),'-map','0:v:0','-map','0:a?',
-                '-sn','-dn','-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p',
+                '-sn','-dn','-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2',
+                '-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p',
                 '-c:a','aac','-movflags','+faststart',str(destination)],600)
             return destination if code==0 and destination.is_file() else None
         except (OSError,TimeoutError):return None

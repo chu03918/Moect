@@ -1,5 +1,5 @@
-import {useEffect, useLayoutEffect, useMemo, useState, type CSSProperties} from 'react'
-import {ArrowUpRight, Check, CheckCircle2, KeyRound, Laptop, LockKeyhole, RefreshCw, ShieldCheck, Sparkles, X} from 'lucide-react'
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties} from 'react'
+import {ArrowUpRight, Check, CheckCircle2, KeyRound, Laptop, Moon, Sun, LockKeyhole, RefreshCw, ShieldCheck, Sparkles, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {AnimatedCollapse} from '@/components/ui/animated-collapse'
 import {Dialog,DialogContent,DialogTitle,DialogDescription,type DialogTriggerShape} from '@/components/ui/dialog'
@@ -8,22 +8,31 @@ import {Switch} from '@/components/ui/switch'
 import {call} from './native'
 import {toast} from '@/components/ui/toast'
 import type {Plugin} from './PluginsPage'
+import {useScene} from './ExtensionPanel'
 
 type Art={skin?:Record<string,string>;picture:string;darkPicture?:string;motion:string;ink:string;radius:number;illustrated:boolean;quips:string[]}
 export type Pass={
-  active:boolean;bound:boolean;tail:string;until:number;online:boolean;notice:string;store:string;
+  active:boolean;bound:boolean;retryRead?:boolean;tail:string;until:number;online:boolean;notice:string;store:string;
+  groupAvailable?:boolean
+  catalogState?:'checking'|'offline'|'pending'|'ready';migratedIds?:string[];awaitingMigration?:number;migrationIssue?:string
   offerFrom?:number;offerUntil?:number;freePluginIds?:string[];offerNames?:string[];revision?:number;checking:boolean;checkedAt?:number;refreshOK?:boolean;refreshPartial?:boolean;voice:string;styles:Record<string,string>;decoration?:string;annualArt?:string;annualColors?:Record<string,string>
 }
 // Keep both SVG variants for this selection. A mode change needs no bridge round-trip.
-export function useArtwork(id:string|undefined,dark:boolean,desktop=false) {
+export function useArtwork(id:string|undefined,dark:boolean,desktop=false,paused=false) {
   const [scene,setScene]=useState<{key:string;art:Art}>()
   const key=id||''
-  useEffect(()=>{
+  const loaded=!!key&&scene?.key===key
+  useLayoutEffect(()=>{
     if(!key){setScene(undefined);return}
+    if(loaded||paused)return
     let current=true
-    call('plus_art',{id:key,both:true}).then(art=>{if(current)setScene({key,art})}).catch(()=>{if(current)setScene(undefined)})
+    call('plus_art',{id:key,both:true}).then(art=>{if(current)setScene({key,art})}).catch(error=>{
+      if(!current)return
+      setScene(undefined)
+      toast.error('主题资料加载失败',{id:'theme-'+key,description:error.message})
+    })
     return ()=>{current=false}
-  },[key])
+  },[key,loaded,paused])
   const skin=useMemo(()=>scene?.key===key && scene?.art.skin
     ? Object.fromEntries(Object.entries(scene.art.skin).map(([k,v])=>['--skin-'+k,v])) : undefined,[key,scene])
   // Popovers and dialogs live outside the app tree. Never project report-only art onto them.
@@ -64,17 +73,17 @@ export function artStyle(art?:CSSProperties,colors?:Record<string,string>):CSSPr
 }
 
 type Shape={shape?:DialogTriggerShape;close:()=>void;changed:()=>Promise<void>}
-const offerDay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'long'})
+const offerDay=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'long',timeStyle:'short',hourCycle:'h23'})
 function offerText(pass:Pass) {
   const names=pass.offerNames
   if(!pass.offerFrom||!pass.offerUntil||!names?.length)return ''
   const products=names.length>2?names.slice(0,2).join('、')+'等 '+names.length+' 款插件':names.join('、')
-  return `北京时间 ${offerDay.format(pass.offerFrom*1000)}至${offerDay.format(pass.offerUntil*1000-1)}，${products}限时免费。`
+  return `北京时间 ${offerDay.format(pass.offerFrom*1000)} 至 ${offerDay.format(pass.offerUntil*1000-1)}，${products}限时免费。`
 }
 
 function PurchaseButton({pass,disabled,className,showError}:{pass:Pass;disabled?:boolean;className?:string;showError?:(message:string)=>void}) {
   const [opening,setOpening]=useState(false)
-  if(pass.active||pass.bound||!pass.store)return null
+  if(pass.active||pass.bound||pass.retryRead||!pass.store)return null
   async function buy(){
     if(opening)return
     setOpening(true)
@@ -118,10 +127,10 @@ export function PassDialog({pass,open,close,changed,shape}:{pass:Pass;open:boole
     finally{setPending('')}
   }
   useEffect(()=>{
-    if(!open||pass.active){setCard('');setConfirm('');setVisible(false)}
+    if(!open||pass.active||pass.bound||pass.retryRead){setCard('');setConfirm('');setVisible(false)}
     if(!open||!pass.bound)setUnbind(false)
     if(!open)setError('')
-  },[open,pass.active,pass.bound])
+  },[open,pass.active,pass.bound,pass.retryRead])
   async function submit(op:'activate'|'verify'|'release') {
     if(pending)return
     setPending(op);setError('')
@@ -138,21 +147,23 @@ export function PassDialog({pass,open,close,changed,shape}:{pass:Pass;open:boole
     } finally {setPending('')}
   }
   const waiting=!!pending
-  const showActivation=!pass.active&&!unbind
+  const showActivation=!pass.active&&!pass.bound&&!pass.retryRead&&!unbind
   return <Dialog open={open} onOpenChange={value=>{if(!value&&!waiting)close()}}>
     <DialogContent frosted triggerShape={shape} className="w-[calc(100%_-_2rem)] max-w-[478px] max-h-[92vh]" scrollAreaClassName="overflow-x-hidden p-6">
       <div className="flex items-center gap-3">
         <span className="plugin-symbol !size-10 !rounded-[14px]">{pass.active?<ShieldCheck size={20}/>:<KeyRound size={20}/>}</span>
-        <DialogTitle className="flex-1">{pass.active?'管理永久授权':pass.bound?'验证永久授权':'激活全部付费插件'}</DialogTitle>
+        <DialogTitle className="flex-1">{pass.active?'管理永久授权':pass.retryRead?'读取本机授权':pass.bound?'验证永久授权':'激活全部付费插件'}</DialogTitle>
         <Button variant="ghost" size="icon" className="size-7" disabled={waiting} aria-label="关闭" onClick={close}><X/></Button>
       </div>
-      <DialogDescription className="mt-3 leading-6">一次支付 ¥6.66，永久使用全部付费插件及后续更新。AI 服务的调用费用由模型服务商另计。</DialogDescription>
+      <DialogDescription className="mt-3 leading-6">{pass.retryRead?'已保留原设备文件。请在原系统账户下重试。':pass.bound
+        ?pass.active?'本机已激活，升级软件和重新安装插件都会保留授权。':'已找到本机授权。联网后会自动验证，无需重新输入卡密。'
+        :'一次支付 ¥6.66，永久使用全部付费插件及后续更新。AI 服务的调用费用由模型服务商另计。'}</DialogDescription>
       <div className="pass-note mt-4">
         {pass.bound?<><span className="flex items-center gap-2 font-semibold"><Laptop size={16}/>本机 · 尾号 {pass.tail}</span>
           <p>最近一次验证的离线凭证有效至 {new Date(pass.until*1000).toLocaleString('zh-CN',{hour12:false})}。</p></>
-          :<p>一张卡密同时限一台设备使用。请妥善保留卡密，在新设备输入即可换机。</p>}
+          :!pass.retryRead&&<p>一张卡密同时限一台设备使用。请妥善保留卡密，在新设备输入即可换机。</p>}
         {!!pass.offerNames?.length&&!pass.active&&<p className="text-primary">{offerText(pass)}</p>}
-        <p>软件更新会保留授权和插件。每 24 小时最多换机 5 次，联网时自动验证。断网后最多可用 24 小时，重新联网即可续验。</p>
+        <p>每 24 小时最多换机 5 次。离线凭证最长有效 24 小时，到期后联网即可续验。</p>
       </div>
       {keys!=='none'&&!unbind&&!confirm&&<div className="mt-3 flex items-center gap-3 text-xs">
         <button className={keys==='confirm'?'text-red-500':'text-muted-foreground hover:text-primary'} disabled={waiting} onClick={clearKeys}>
@@ -179,48 +190,80 @@ export function PassDialog({pass,open,close,changed,shape}:{pass:Pass;open:boole
         {pass.bound&&!confirm&&<Button disabled={waiting} variant="ghost" className="mr-auto" onClick={()=>{setUnbind(!unbind);setVisible(false);setCard('');setError('')}}>{unbind?'取消':'解除绑定'}</Button>}
         {!confirm&&<PurchaseButton pass={pass} disabled={waiting} className="mr-auto" showError={setError}/>}
         {unbind?<Button disabled={waiting} variant="destructive" onClick={()=>submit('release')}>确认解绑</Button>:<>
-          {pass.bound&&!confirm&&<Button variant={pass.active?'default':'outline'} disabled={waiting} onClick={()=>submit('verify')}>{pending==='verify'?<Loader/>:<RefreshCw/>}联网验证</Button>}
+          {(pass.bound||pass.retryRead)&&!confirm&&<Button variant="default" disabled={waiting} onClick={()=>submit('verify')}>{pending==='verify'?<Loader/>:<RefreshCw/>}{pass.retryRead?'重新读取':'联网验证'}</Button>}
           {confirm&&<Button variant="outline" disabled={waiting} onClick={()=>setConfirm('')}>取消</Button>}
-          {!pass.active&&<Button disabled={waiting||!card.trim()} onClick={()=>submit('activate')}>{pending==='activate'?<Loader/>:<Check/>}{confirm?'确认换机':'激活本机'}</Button>}
+          {showActivation&&<Button disabled={waiting||!card.trim()} onClick={()=>submit('activate')}>{pending==='activate'?<Loader/>:<Check/>}{confirm?'确认换机':'激活本机'}</Button>}
         </>}
       </div>
     </DialogContent>
   </Dialog>
 }
 
-export function PassBanner({pass,open,refresh,manual,pending}:{pass:Pass;open:(event:React.MouseEvent<HTMLElement>)=>void;refresh:()=>void;manual:boolean;pending:boolean}) {
+export function PassBanner({pass,open,refresh,manual,pending,reinstall}:{pass:Pass;open:(event:React.MouseEvent<HTMLElement>)=>void;refresh:()=>void;manual:boolean;pending:boolean;reinstall:boolean}) {
   const active=pass.active
-  const status=!manual?'':pass.checking||pending?'正在检查全部在线插件…':pass.refreshOK?'已刷新插件目录并检查更新。':
-    pass.refreshPartial?'部分插件检查失败，已保留上次结果。':'刷新失败，请检查网络后重试。'
+  const checking=pass.checking||pass.catalogState==='checking'
+  // A successful catalog request can still contain only the old package format.
+  // Keep license recovery ahead of catalog feedback, including manual refreshes.
+  const auth=pass.retryRead?pass.notice||'请在原系统账户下重新读取授权。':
+    pass.bound&&!active?pass.notice||'本机授权已保留，请联网验证，无需重新输入卡密。':''
+  const catalog=pass.catalogState==='checking'?'正在获取插件目录…':
+    pass.catalogState==='offline'?'暂未获取插件目录，请联网后刷新。':
+    pass.catalogState==='pending'?'新版插件暂未上架，请稍后刷新目录。':''
+  const status=auth||(manual&&(checking||pending)?'正在检查全部在线插件…':catalog)||
+    (manual&&!pass.refreshOK?(pass.refreshPartial?'部分插件检查失败，已保留上次结果。':'刷新失败，请检查网络后重试。'):'')||
+    pass.notice||(reinstall?(active?'旧版插件已移除，授权已保留。':'旧版插件已移除。')+'可在「全部」中按需重新安装。':'')||
+    (manual?'已刷新插件目录并检查更新。':'')
 
   return <div className={'pass-banner'+(active?' is-active':'')}>
     <div className="pass-stamp">{active?<CheckCircle2/>:<Sparkles/>}</div>
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[15px] font-semibold">
-        {active?'已激活全部付费插件':pass.bound?'本机授权待验证':'全部付费插件'}
-        <span className="pass-chip">{active?'永久有效':pass.bound?'请联网验证':'¥6.66 · 一次购买'}</span>
+        {active?'已激活全部付费插件':pass.retryRead?'本机授权待读取':pass.bound?'本机授权待验证':'全部付费插件'}
+        <span className="pass-chip">{active?'永久有效':pass.retryRead?'请重试':pass.bound?'请联网验证':'¥6.66 · 一次购买'}</span>
       </div>
-      <p role="status" className="mt-1.5 text-xs leading-5 text-muted-foreground">{status||pass.notice||(active?
+      <p role="status" className="mt-1.5 text-xs leading-5 text-muted-foreground">{status||(active?
         '包含后续所有付费插件和更新，可在下方按需安装。':'永久使用，包含后续新增的付费插件和更新。免费功能照常使用。')}</p>
+      {!!pass.awaitingMigration&&<p className="mt-1 text-xs leading-5 text-muted-foreground">已保留 {pass.awaitingMigration} 个旧插件，待确认有兼容新版后再迁移。原授权和设置不变。</p>}
+      {pass.migrationIssue&&<p role="alert" className="mt-1 break-words text-xs leading-5 text-red-600 dark:text-red-400">{pass.migrationIssue}</p>}
       {!!pass.offerNames?.length&&!active&&<p className="mt-1 text-xs leading-5 text-primary">{offerText(pass)}</p>}
     </div>
     <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-      <Button variant="ghost" size="icon" className="size-8" aria-label="检查全部插件更新" title="刷新目录并检查全部在线插件更新" disabled={pass.checking||pending} onClick={refresh}>
-        <RefreshCw className={manual&&(pass.checking||pending)?'animate-spin':''}/>
+      <Button variant="ghost" size="icon" className="size-8" aria-label="检查全部插件更新" title="刷新目录并检查全部在线插件更新" disabled={checking||pending} onClick={refresh}>
+        <RefreshCw className={manual&&(checking||pending)?'animate-spin':''}/>
       </Button>
       <PurchaseButton pass={pass}/>
-      <Button variant={active?'outline':'default'} onClick={open}>{active?<ShieldCheck/>:<KeyRound/>}{pass.bound?'管理授权':'卡密激活'}</Button>
+      <Button variant={active?'outline':'default'} onClick={open}>{active?<ShieldCheck/>:<KeyRound/>}{pass.bound||pass.retryRead?'管理授权':'卡密激活'}</Button>
     </div>
   </div>
 }
 
 const targets=[['app','软件外观','侧栏、界面和卡片配色'],['archive','HTML 导出','会话、朋友圈、收藏等导出页面'],['annual','年报','个人、双人、群聊年报和 HTML 文件']]
+export function selectedTargets(pass:Pass,accent:string,key:string) {
+  return targets.filter(([k])=>k==='app'||pass.styles[k]==='inherit'?accent==='plugin:'+key:pass.styles[k]===key)
+}
+
+function ThemePreview({item}:{item:Plugin}) {
+  const [dark,setDark]=useState(()=>document.documentElement.classList.contains('dark'))
+  const ref=useRef<HTMLButtonElement>(null)
+  const id=item.id+'/'+item.version
+  const art=useArtwork(id,dark)
+  useScene(id,dark,'app',ref)
+  return <div className="theme-showcase" data-mode={dark?'dark':'light'} style={{...art?.style,'--swatch':(dark?item.dark:item.light)||'var(--primary)'} as CSSProperties}>
+    <div className="theme-sample">
+      <button className="theme-mode" type="button" aria-label={dark?'预览浅色':'预览深色'} onClick={()=>setDark(d=>!d)}>
+        {dark?<Moon size={14}/>:<Sun size={14}/>}{dark?'深色':'浅色'}
+      </button>
+      <span aria-hidden="true">你好呀</span><span aria-hidden="true">新消息</span>
+    </div>
+    <button ref={ref} type="button" className="theme-figure" aria-label={'与'+item.name+'互动'} title="点击预览主题效果"/>
+  </div>
+}
+
 export function ThemeTargets({item,pass,accent,open,close,changed,shape}:{item:Plugin;pass:Pass;accent:string;open:boolean}&Shape) {
-  const art=useArtwork(item.id+'/'+item.version,document.documentElement.classList.contains('dark'))
   const {archive,annual}=pass.styles
   const [enabled,setEnabled]=useState<string[]>([])
   useLayoutEffect(()=>{
-    if(open)setEnabled(targets.map(([key])=>key).filter(k=>k==='app'||pass.styles[k]==='inherit'?accent==='plugin:'+item.id:pass.styles[k]===item.id))
+    if(open)setEnabled(selectedTargets(pass,accent,item.id).map(([key])=>key))
   },[open,item.id,accent,archive,annual])
   const [saving,setSaving]=useState(false)
   const commit=async(follow=false)=>{
@@ -234,22 +277,20 @@ export function ThemeTargets({item,pass,accent,open,close,changed,shape}:{item:P
     finally {setSaving(false)}
   }
   return <Dialog open={open} onOpenChange={v=>{if(!v&&!saving)close()}}>
-    <DialogContent frosted triggerShape={shape} className="max-w-[440px] p-6">
+    <DialogContent frosted triggerShape={shape} className="w-[calc(100%_-_2rem)] max-w-[486px] max-h-[92vh]" scrollAreaClassName="overflow-x-hidden p-6">
       <div className="flex items-center justify-between">
         <DialogTitle>{item.name}</DialogTitle>
         <Button variant="ghost" size="icon" className="size-7" disabled={saving} onClick={close} aria-label="关闭"><X/></Button>
       </div>
       <DialogDescription>选择应用位置。已导出的文件会保留原来的外观。</DialogDescription>
-      <div className="theme-showcase" aria-hidden="true" style={{...art?.style,'--swatch':item.light,'--night':item.dark} as CSSProperties}>
-        <div className="theme-sample"><i/><i/><i/></div><div className="theme-figure"/>
-      </div>
+      <ThemePreview item={item}/>
       <div className="mt-3 divide-y divide-border/60">
         {targets.map(([id,label,hint])=><label className="flex cursor-pointer items-center justify-between gap-3 py-3" key={id}>
           <div><h4 className="text-sm font-medium">{label}</h4><p className="mt-1 text-xs text-muted-foreground">{hint}</p></div>
           <Switch aria-label={'应用到'+label} disabled={saving} checked={enabled.includes(id)} onCheckedChange={v=>setEnabled(prev=>v?[...prev,id]:prev.filter(t=>t!==id))}/>
         </label>)}
       </div>
-      <div className="mt-4 flex items-center justify-between gap-2">
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
         <Button variant="ghost" className="text-xs text-muted-foreground" disabled={saving} onClick={()=>commit(true)}>导出和年报跟随软件</Button>
         <Button disabled={saving} onClick={()=>commit()}><Check/>保存设置</Button>
       </div>
@@ -257,6 +298,6 @@ export function ThemeTargets({item,pass,accent,open,close,changed,shape}:{item:P
   </Dialog>
 }
 
-export function LockedButton({open}:{open:(e:React.MouseEvent<HTMLElement>)=>void}) {
-  return <Button variant="outline" onClick={open}><LockKeyhole/>激活使用</Button>
+export function LockedButton({open,bound}:{bound?:boolean;open:(e:React.MouseEvent<HTMLElement>)=>void}) {
+  return <Button variant="outline" onClick={open}><LockKeyhole/>{bound?'验证授权':'激活使用'}</Button>
 }

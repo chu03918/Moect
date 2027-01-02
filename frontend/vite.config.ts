@@ -1,3 +1,4 @@
+import {desktopCsp} from './bundle-csp'
 import {defineConfig} from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwind from '@tailwindcss/vite'
@@ -6,7 +7,7 @@ import {readFileSync} from 'node:fs'
 
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwind(), {
+  plugins: [react(), tailwind(), desktopCsp(), {
     name: 'moect-icons',
     apply: 'build',
     generateBundle() {

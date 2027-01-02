@@ -24,7 +24,7 @@ from .plugin_manifest import OFFLINE_PACKAGES
 from .plugin_registry import CATALOG, package_filename, registered, release_path, release_url, scripts_match
 from .storage import file_entries
 from .version import VERSION
-from . import plus_catalog as plus, plugin_contract as contract
+from . import plus_catalog as plus, plugin_contract as contract, premium_runtime as runtime
 from .plugin_catalog import public_manifest, PUBLIC_RECIPES
 from .plugin_access import Access, LOCKED, UNREACHABLE
 
@@ -47,6 +47,8 @@ PART_SIZE = 20 * BLOCK
 # A channel only serves packages for the same host interface and file layout.
 RECEIPT = '.moect-release.json'
 MAX_RECEIPT = 128 * 1024
+# Only these store products moved from host recipes to signed components.
+LEGACY_RECIPES = frozenset({'plus-assistant','plus-library','plus-reply','plus-media','plus-dawn','plus-spring'})
 LOCAL = 'local.'  # A dot is not permitted in a catalog ID.
 
 
@@ -87,6 +89,9 @@ def incompatibility(spec):
     # own version to Moect's version or infer a conflict from an app upgrade.
     if spec.get('id') in CATALOG and not scripts_match(spec['id'], spec['files']):
         return INCOMPATIBLE
+    if (spec.get('paid') and spec.get('schema')=='moect-extension/1'
+            and spec.get('type') in contract.AI | {'media'}):
+        return runtime.UPGRADE
     rule = spec.get('compatibility', {})
     if spec.get('listingOnly') or rule.get('api',1)>PLUGIN_API:
         return UPGRADE
@@ -331,6 +336,64 @@ def inspect_package(source, specs=None):
     return key
 
 
+def _copy_verified(src, out, size, digest, advance):
+    checksum = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = src.read(min(BLOCK, remaining))
+        if not block:
+            return False
+        checksum.update(block)
+        if out:
+            out.write(block)
+        remaining -= len(block)
+        advance(len(block))
+    return not src.read(1) and checksum.hexdigest() == digest
+
+
+def _update_model(access, current, old, spec, ready, step, cancelled=lambda: False):
+    """Stage a separate verified tree. Never patch installed or loaded files in place."""
+    from .model_update import ModelArchive
+    files = platform_files(spec)
+    size = sum(v[0] for v in files.values())
+    done = 0
+    def advance(n):
+        nonlocal done
+        done += n
+        step('verifying', 2 + 96 * done // size)
+
+    step('downloading', 1)
+    source = ModelArchive(access, spec, cancelled)
+    with zipfile.ZipFile(source) as archive:
+        index = _zip_index(archive)
+        if set(index) != set(spec['files']) or len(index) != len(archive.infolist()):
+            raise ValueError(INVALID)
+        for name, (length, digest) in files.items():
+            if index[name].file_size != length:
+                raise ValueError(INVALID)
+            access.require(spec['id'])
+            dest = ready / name
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            if old['files'].get(name) == files[name]:
+                before = done
+                try:
+                    previous = _regular(current, name)
+                except (OSError, ValueError):
+                    previous = None
+                if previous is not None:
+                    with previous.open('rb') as src, dest.open('xb') as out:
+                        if _copy_verified(src, out, length, digest, advance):
+                            continue
+                    # A same-size local file can still be corrupt. Repair just this member.
+                    dest.unlink()
+                    done = before
+            step('downloading', 2 + 96 * done // size)
+            with source.member(archive, index[name]) as src, dest.open('xb') as out:
+                if not _copy_verified(src, out, length, digest, advance):
+                    raise ValueError(INVALID)
+    _check_installed(ready, spec, files)
+
+
 def verify_files(source, spec, *, target=None, progress=lambda n: None, all_platforms=False):
     """Never extract an archive path or accept hashes supplied by a package."""
     files = spec['files'] if all_platforms else platform_files(spec)
@@ -342,6 +405,11 @@ def verify_files(source, spec, *, target=None, progress=lambda n: None, all_plat
         elif source.stat().st_size != spec['size'] or file_hash(source) != spec['sha256']:
             raise ValueError(INVALID)
     total = 0
+    def advance(n):
+        nonlocal total
+        total += n
+        progress(total)
+
     # GitHub source archives may add a long enclosing folder to small themes.
     if spec.get('paid'):
         limit = plus.MAX_PREVIEW if spec.get('preview') else spec['size'] * 2
@@ -364,24 +432,12 @@ def verify_files(source, spec, *, target=None, progress=lambda n: None, all_plat
         for name, (size, digest) in files.items():
             if entries is not None and entries[name].file_size != size:
                 raise ValueError(INVALID)
-            checksum = hashlib.sha256()
-            remaining = size
             with read(name) as src:
                 if target:
                     path = target/name
                     path.parent.mkdir(exist_ok=True, parents=True)
                 with path.open('xb') if target else nullcontext() as out:
-                    while remaining:
-                        block = src.read(min(BLOCK, remaining))
-                        if not block:
-                            raise ValueError(INVALID)
-                        checksum.update(block)
-                        if out:
-                            out.write(block)
-                        remaining -= len(block)
-                        total += len(block)
-                        progress(total)
-                    if src.read(1) or checksum.hexdigest() != digest:
+                    if not _copy_verified(src, out, size, digest, advance):
                         raise ValueError(INVALID)
 
 
@@ -402,6 +458,7 @@ class Plugins:
         self.revision = 0
         self.pending = {}
         self.access = Access(service.root)
+        self.access.on_change = self._access_changed
         self._resume = {}
         self.plus_started = False
         self.check_results = {}
@@ -409,19 +466,119 @@ class Plugins:
         self.plus_catalog = {}
         self.plus_revision = -1
         self._has_calendar = False
-        self.plus_cache = self.access.path/'catalog.json'
+        self._catalog_ready = False
+        self._cache_dirty = False
+        self.plus_cache = self.access.path/'catalog-v2.json'
+        self.components = {}
         self.readers = {}
         self.decorations = {}
         self.cache = service.root/'online'/'plugin-catalog.json'
+        self._migration_pending = set()
+        self._migration_blocked = set()
+        self.migrated = set()
+        self.migration_issue = ''
         self._recover_updates()
+        self._migrate_recipes()
         for key, base in self.official.items():
             self._restore(key, base)
+        expected = set(self.migrated)
         self._restore_themes()
+        if expected != self.migrated:
+            # A crash may have committed a component before its marker was saved.
+            self._persist_migration()
         self._restore_releases()
         try:
-            self._apply_plus(*plus.cached(self.plus_cache))
+            if self.plus_cache.exists():
+                self._apply_plus(*plus.cached(self.plus_cache))
+            else:
+                # The two catalog generations share only the signed offer calendar.
+                self.access.offer = plus.cached(self.access.path/'catalog.json')[3] or plus.access.Offer()
         except (OSError,ValueError,KeyError,TypeError,AttributeError,RecursionError):
             pass
+
+        self._media_enabled = self.enabled('plus-media')
+
+    def _save_migration(self):
+        atomic_write_bytes(self.root/'.runtime-2.json', json.dumps({
+            'pending': sorted(self._migration_pending), 'reinstall': sorted(self.migrated)
+        }, separators=(',', ':')).encode())
+
+    def _persist_migration(self):
+        try:
+            self._save_migration()
+        except OSError:
+            self.migration_issue='无法保存插件迁移记录，请检查插件目录权限后重启。'
+
+    def _migrate_recipes(self, *, confirmed=False):
+        """One desktop-only transition, never keyed to the app version."""
+        if not getattr(getattr(self.service, '_config_file', None), 'writer', None):
+            return
+        marker = self.root/'.runtime-2.json'
+        try:
+            self.root.mkdir(exist_ok=True)
+            if is_link(self.root) or self.root.resolve()!=self.root:
+                raise ValueError(INVALID)
+            if os.path.lexists(marker):
+                with _regular(self.root,marker.name).open('rb') as src:
+                    record = json.loads(src.read(1024))
+                pending, removed = set(record['pending']), set(record['reinstall'])
+                if not (pending | removed) <= LEGACY_RECIPES or pending & removed:
+                    raise ValueError(INVALID)
+                self._migration_pending, self.migrated = pending, removed
+            else:
+                # Commit the finite scope first so a later launch cannot pick up
+                # plugins installed after this transition, even after a crash.
+                self._migration_pending = {k for k in LEGACY_RECIPES if os.path.lexists(self.root/k)}
+                self._save_migration()
+            self.migration_issue = ''
+            self._migration_blocked.clear()
+            if not self._migration_pending:
+                return
+            before=set(self._migration_pending)
+            for key in sorted(before):
+                path = self.root/key
+                try:
+                    if os.path.lexists(path):
+                        spec = self._paid_receipt(path)
+                        if not plus.legacy_recipe(spec):
+                            self._migration_pending.remove(key)
+                            continue
+                        # A cached listing is not evidence that a replacement can
+                        # still be obtained. An offline launch must remain reversible.
+                        replacement=self.plus_catalog.get(key)
+                        if (not confirmed or not replacement or replacement.get('schema')!=runtime.SCHEMA
+                                or replacement.get('type')!=spec['type'] or incompatibility(replacement)
+                                or version(replacement['version'])<=version(spec['version'])):
+                            continue
+                        # Refuse links, unexpected entries and modified files.
+                        # Activation, preferences and .disabled are outside this tree.
+                        if (set(spec['files']) != plus.CORE or
+                                {p.name for p in path.iterdir()} != plus.CORE | {RECEIPT}):
+                            raise ValueError(FOREIGN)
+                        verify_files(path,spec)
+                        with tempfile.TemporaryDirectory(dir=self.root, prefix='.retire-', ignore_cleanup_errors=True) as tmp:
+                            path.rename(Path(tmp)/key)
+                    self.migrated.add(key)
+                    self._migration_pending.remove(key)
+                    if key in self.states:
+                        self.states[key].update(phase='idle',error='')
+                except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
+                    self._migration_blocked.add(key)
+                    self.migration_issue='部分插件目录被占用或已更改，原文件已保留。请关闭占用程序后重试，或备份并移走对应目录后重启。'
+            if before!=self._migration_pending:
+                self._save_migration()
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            self.migration_issue='无法保存插件迁移记录，请检查插件目录权限后重启。'
+
+    @staticmethod
+    def _paid_receipt(path):
+        if is_link(path) or not path.is_dir() or path.resolve()!=path:
+            raise ValueError(INVALID)
+        with _regular(path, RECEIPT).open('rb') as src:
+            spec=plus.receipt(json.loads(src.read(32769)))
+        if spec['id']!=path.name:
+            raise ValueError(INVALID)
+        return spec
 
     def _recover_updates(self):
         # A process exit between the two directory renames must not lose the
@@ -441,11 +598,20 @@ class Plugins:
                 if not key or backup.name != '.rollback-'+key or Path(key).name!=key:
                     continue
                 dest = self.root/key
-                if os.path.lexists(dest):
-                    # Commit completed before cleanup. Never overwrite either copy.
-                    backup.rename(self.root/('.recovered-'+os.urandom(12).hex()))
-                else:
+                if not os.path.lexists(dest):
                     backup.rename(dest)
+                    continue
+                # A crash after the second rename leaves two copies. Finalize the
+                # rollback slot only for matching, verified component revisions.
+                prior = self._verified_revision(backup,key) if plus.paid(key) else None
+                current = self._verified_revision(dest,key) if prior else None
+                if prior and current and prior['type']==current['type'] and version(prior['version'])<version(current['version']):
+                    previous=self.root/('.previous-'+key)
+                    if os.path.lexists(previous):
+                        previous.rename(self.root/('.recovered-'+os.urandom(12).hex()))
+                    backup.rename(previous)
+                else:
+                    backup.rename(self.root/('.recovered-'+os.urandom(12).hex()))
             except (OSError, ValueError):
                 continue
 
@@ -468,7 +634,14 @@ class Plugins:
                     if spec.get('paid'):
                         _check_installed(root, spec, platform_files(spec))
                         content = plus.content(root, spec)
+                        pkg = runtime.read(root,spec)
+                        if pkg:
+                            self.components[key]=pkg
                         if spec.get('type')=='theme':
+                            if pkg:
+                                if not hasattr(content,'picture'):
+                                    raise ValueError(INVALID)
+                                content._component=pkg
                             self.decorations[key] = content
                     else:
                         verify_files(root, spec)
@@ -484,6 +657,33 @@ class Plugins:
             phase='error' if error else 'idle', progress=0, error=error,
             checking=False, checkError='', checkedAt=0, updateVersion='',
             **info)
+        if installed and spec.get('schema') == runtime.SCHEMA:
+            prior=self._previous(key)
+            if prior and version(prior['version'])<version(spec['version']):
+                self.states[key]['previousVersion']=prior['version']
+
+    def _previous(self,key):
+        """Only one verified previous revision per ID, outside the active directory."""
+        spec=self._verified_revision(self.root/('.previous-'+key),key)
+        if spec and spec['type']==self.active[key]['type']:
+            return spec
+        return None
+
+    @staticmethod
+    def _verified_revision(prev,key):
+        try:
+            if not prev.is_dir() or is_link(prev):
+                return None
+            with _regular(prev,RECEIPT).open('rb') as stream:
+                spec=plus.receipt(json.loads(stream.read(32769)))
+            if spec['schema']!=runtime.SCHEMA or spec['id']!=key or incompatibility(spec):
+                return None
+            _check_installed(prev,spec,platform_files(spec))
+            plus.content(prev,spec)
+            runtime.read(prev,spec)
+            return spec
+        except (OSError,ValueError,TypeError,KeyError,IndexError,RecursionError,AttributeError):
+            return None
 
     @property
     def public_key(self):
@@ -503,11 +703,12 @@ class Plugins:
                         self._restore(path.name, local)
                     continue
                 if plus.paid(path.name):
-                    with _regular(path, RECEIPT).open('rb') as stream:
-                        spec = plus.receipt(json.loads(stream.read(32769)))
-                    if spec['id']==path.name:
+                    spec=self._paid_receipt(path)
+                    if not plus.legacy_recipe(spec):
                         self._restore(path.name, spec)
                         self.states[path.name]['unlisted'] = True
+                        if self.states[path.name]['installed']:
+                            self.migrated.discard(path.name)
                     continue
                 validate_id(path.name)
                 with _regular(path, RECEIPT).open('rb') as stream:
@@ -561,10 +762,11 @@ class Plugins:
                         and previous['sha256'] != spec['sha256']):
                     raise ValueError(CHANGED)
 
-    def _apply_plus(self, revision, store, specs, window):
-        if revision < self.plus_revision:
+    def _apply_plus(self, revision, store, specs, window, ready=True):
+        if revision < self.plus_revision or (self._catalog_ready and not ready):
             raise ValueError(CHANGED)
         self._validate_channel(specs)
+        self._catalog_ready = ready
         self.plus_revision = revision
         self.access.store = store
         self._has_calendar = window is not None
@@ -581,7 +783,7 @@ class Plugins:
     def _refresh_plus(self):
         from .plugin_access import private_write
         # Older cached catalogs predate the signed promotion calendar.
-        revision = self.plus_revision if self._has_calendar else -1
+        revision = self.plus_revision if self._catalog_ready and self._has_calendar and not self._cache_dirty else -1
         dates = []
         update = plus.fetch(revision, dates.append)
         with self.lock:
@@ -589,17 +791,38 @@ class Plugins:
                 return False
             if update is not None:
                 raw, data = update
-                if data[0] == self.plus_revision and (data[2] != self.plus_catalog or
+                # The old service may have ignored the runtime header at this
+                # exact revision. It cannot pin the client to its legacy channel.
+                switching = not self._catalog_ready and data[4]
+                if not switching and data[0] == self.plus_revision and (data[1] != self.access.store or data[2] != self.plus_catalog or
                         (self._has_calendar and data[3] != self.access.offer)):
                     raise ValueError(CHANGED)
-                if self.plus_revision != data[0] or not self._has_calendar:
+                if switching or self.plus_revision != data[0] or not self._has_calendar or self._cache_dirty:
                     self._apply_plus(*data)
-                    private_write(self.plus_cache, raw)
+                    try:
+                        private_write(self.plus_cache, raw)
+                        self._cache_dirty = False
+                    except OSError:
+                        # Use the verified response now, retry caching on the next check.
+                        self._cache_dirty = True
             elif revision != self.plus_revision:
                 return True
+            if self._catalog_ready and self._migration_pending:
+                self._migrate_recipes(confirmed=True)
             if dates:
                 self.access.sync_clock(dates[0])
+            self._access_changed()
         return True
+
+    @property
+    def catalog_state(self):
+        if self._catalog_ready:
+            return 'ready'
+        if plus.CHANNEL in self.pending or not self.plus_started and plus.CHANNEL not in self.check_results:
+            return 'checking'
+        if self.plus_revision<0 or self.check_results.get(plus.CHANNEL) is False:
+            return 'offline'
+        return 'pending'
 
     def start_plus(self):
         with self.lock:
@@ -658,6 +881,7 @@ class Plugins:
             if self.service._closed:
                 raise ValueError(CHECK_FAILED)
             self._queue_public()
+            self.access.retry_verification()
             self._queue_check(plus.CHANNEL)
             return {'ok': True, 'checkedAt': self.checked_at}
 
@@ -830,16 +1054,47 @@ class Plugins:
                 self._index_partials()
             return total
 
+    def _access_changed(self):
+        with self.lock:
+            runtime.invalidate(self)
+            scheduler=getattr(self.service,'scheduler',None)
+            if not scheduler or self.service._closed:
+                return
+            enabled = self.enabled('plus-media')
+            if enabled == self._media_enabled and not (enabled and isinstance(scheduler.media,runtime.IdleMedia)):
+                return
+            self._media_enabled = enabled
+            if not enabled:
+                scheduler.media.suspend('plus-media')
+            elif isinstance(scheduler.media,runtime.IdleMedia):
+                scheduler.media=runtime.media(scheduler)
+            scheduler.wake()
+
     def snapshot(self):
         with self.lock:
+            # The offer clock can cross either boundary without a new HTTP response.
+            if self.enabled('plus-media') != self._media_enabled:
+                self._access_changed()
+            else:
+                runtime.invalidate(self)
             rows = [item.copy() for item in self.states.values()]
             for item in rows:
+                if item['id'] in self._migration_pending:
+                    blocked = item['id'] in self._migration_blocked
+                    reason = ('请检查目录：'+str(self.root/item['id']) if blocked else
+                              item.get('incompatibility') or '等待联网确认兼容版本，已保留旧插件。')
+                    item.update(migrationBlocked=True, enabled=False, supported=False,
+                                incompatibility=reason, phase='idle', error='', updateVersion='')
+                    continue
                 sample = item.pop('_transfer', None)
                 if sample and item['phase'] == 'downloading':
                     transfer = sample.copy()
                     if time.monotonic() - transfer.pop('at') >= 5:
                         transfer.update(rate=0, stalled=True)
                     item['transfer'] = transfer
+                if not item.get('paid') and item.get('type') in PUBLIC_RECIPES:
+                    pkg=runtime.recipe_provider(self) if item['enabled'] else None
+                    item['runtimeKey']=pkg.ident+'/'+pkg.version if pkg else ''
                 if item.get('paid'):
                     item.update(locked=not self.access.allows(item['id']), enabled=self.enabled(item['id']))
                     spec = self.plus_catalog.get(item['id'])
@@ -854,6 +1109,7 @@ class Plugins:
 
     def close(self):
         with self.lock:
+            runtime.invalidate(self,closing=True)
             self.access.close()
             self.pending.clear()
             if self.operation:
@@ -861,7 +1117,9 @@ class Plugins:
 
     @property
     def group_enabled(self):
-        return self.service.config.get('group_annual_enabled', False) and self.access.allows(plus.access.GROUP_REPORT)
+        from .annual_group import available
+        return (self.service.config.get('group_annual_enabled', False) and available()
+                and self.access.allows(plus.access.GROUP_REPORT))
 
     def enabled(self, key):
         return bool(self.states.get(key, {}).get('enabled') and (not plus.paid(key) or self.access.allows(key)))
@@ -997,6 +1255,10 @@ class Plugins:
                            for job in self.service.config['tasks'])):
                 raise ValueError(BUSY)
             item = self.states[key]
+            if key in self._migration_pending and action in ('plugin_install','plugin_update'):
+                raise ValueError(self.migration_issue or '请先联网确认对应的兼容版本，旧插件已保留。')
+            if 'installedVersion' in payload and (not item['installed'] or payload['installedVersion']!=item['version']):
+                raise ValueError(CHANGED)
             if item.get('local') and action not in ('plugin_toggle', 'plugin_uninstall') and not local:
                 raise ValueError('本地主题请通过本地导入更新。')
             if item.get('unlisted') and action in ('plugin_install', 'plugin_update') and source is None:
@@ -1018,13 +1280,25 @@ class Plugins:
                 elif not marker.exists():
                     marker.touch(exist_ok=False)
                 if not enabled:
-                    if item.get('type')=='media' and getattr(self.service, 'scheduler', None):
-                        self.service.scheduler.media.suspend(key)
                     self._reset_accent(key)
                 item.update(enabled=enabled, phase='idle', error='')
-            elif action in ('plugin_install', 'plugin_update', 'plugin_uninstall'):
+                self._access_changed()
+            elif action in ('plugin_install', 'plugin_update', 'plugin_uninstall','plugin_rollback'):
                 removing = action == 'plugin_uninstall'
+                rollback = action == 'plugin_rollback'
                 spec = local or self.active[key]
+                if item.get('type')=='media' and getattr(self.service,'scheduler',None):
+                    media=self.service.scheduler.media
+                    if not removing and (media.running or getattr(media,'once',None)):
+                        raise ValueError(BUSY)
+                if rollback:
+                    if not item.get('paid') or not item['installed'] or not item.get('previousVersion'):
+                        raise ValueError(CHANGED)
+                    spec=self._previous(key)
+                    if (not spec or spec['version']!=payload.get('version')
+                            or version(spec['version'])>=version(item['version'])):
+                        raise ValueError(CHANGED)
+                    source=self.root/('.previous-'+key)
                 if action == 'plugin_update':
                     spec = self.offers.get(key)
                     if not spec or item['checking'] or not item['installed'] or payload.get('version') != spec['version']:
@@ -1040,7 +1314,7 @@ class Plugins:
                 phase = 'removing' if removing else ('verifying' if source else 'downloading')
                 item.update(phase=phase, error='', progress=0)
                 try:
-                    threading.Thread(target=self._run, args=(key, cancel, source, removing, spec),
+                    threading.Thread(target=self._run, args=(key, cancel, source, removing, spec, rollback),
                                      name='moect-plugin-installer', daemon=False).start()
                 except RuntimeError:
                     self.operation = None
@@ -1056,9 +1330,13 @@ class Plugins:
             self.access.require(key)
             if not self._refresh_plus():
                 raise ValueError(CHECK_FAILED)
-            if self.plus_catalog.get(key) != spec:
-                raise ValueError(CHANGED if key in self.plus_catalog else WITHDRAWN)
-            return spec
+            current = self.plus_catalog.get(key)
+            if not current:
+                raise ValueError(WITHDRAWN)
+            if current != spec and (item['installed'] or current.get('type')!=spec.get('type')
+                                   or version(current['version'])<=version(spec['version'])):
+                raise ValueError(CHANGED)
+            return current
         if key not in CATALOG:
             if not self._refresh_catalog():
                 raise ValueError(CHECK_FAILED)
@@ -1109,7 +1387,9 @@ class Plugins:
         if checksum.hexdigest() != spec['sha256']:
             raise ValueError(INVALID)
 
-    def _run(self, key, cancel, source, removing, spec):
+    def _run(self, key, cancel, source, removing, spec, rollback=False):
+        component=None
+        previous=self.root/('.previous-'+key)
         item = self.states[key]
         online = source is None and not removing
         error = ''
@@ -1140,20 +1420,34 @@ class Plugins:
                     if not info['supported']:
                         raise ValueError(info['incompatibility'])
                     installed_size = info['installedSize']
-                    needed = installed_size + (spec['size'] if source is None else 0)
-                    if spec.get('paid') and source is None:
-                        needed -= self.access.available_bytes(spec)
-                    if shutil.disk_usage(stage).free < needed + 8*BLOCK:
+                    from .model_update import RangeUnavailable
+                    delta = (source is None and item['installed'] and spec.get('schema') == plus.MODEL_SCHEMA
+                             and self.active[key].get('paid') and self.active[key]['type'] == spec['type']
+                             and version(spec['version']) > version(item['version']))
+                    free = shutil.disk_usage(stage).free - 8*BLOCK
+                    if free < installed_size:
                         raise ValueError(NO_SPACE)
-                    start = 0
-                    if source is None:
-                        source = stage/'download.zip'
-                        self._download(spec, source, step, report)
-                        start = 80
-                    ready.mkdir()
-                    step('verifying', start)
-                    verify_files(source, spec, target=ready,
-                        progress=lambda n: step('verifying', start+(98-start)*n//installed_size))
+                    if delta:
+                        ready.mkdir()
+                        try:
+                            _update_model(self.access, self.root/key, self.active[key], spec, ready, step, cancel.is_set)
+                        except RangeUnavailable:
+                            # Only an unsupported transport may fall back, never a failed signature or digest.
+                            shutil.rmtree(ready)
+                            delta = False
+                    if not delta:
+                        start = 0
+                        if source is None:
+                            remaining = spec['size'] - (self.access.available_bytes(spec) if spec.get('paid') else 0)
+                            if free < installed_size + remaining:
+                                raise ValueError(NO_SPACE)
+                            source = stage/'download.zip'
+                            self._download(spec, source, step, report)
+                            start = 80
+                        ready.mkdir()
+                        step('verifying', start)
+                        verify_files(source, spec, target=ready,
+                            progress=lambda n: step('verifying', start+(98-start)*n//installed_size))
                     if not spec.get('local') and inspect_package(ready, {key: spec}) != key:
                         raise ValueError(INVALID)
                     if spec.get('paid'):
@@ -1161,6 +1455,14 @@ class Plugins:
                         if plus.receipt(json.loads(spec['receipt'])) != spec:
                             raise ValueError(INVALID)
                         content = plus.content(ready, spec)
+                        component=runtime.read(ready,spec,check=True)
+                        if component and spec.get('type')=='theme':
+                            if not hasattr(content,'picture'):
+                                raise ValueError(INVALID)
+                            content._component=component
+                            from .theme_art import layers
+                            for mode in ('light','dark'):
+                                layers(content,mode,key)
                     elif key not in self.official and not spec.get('local'):
                         signed = read_theme_receipt(spec['receipt'], key, self.public_key)
                         theme = public_manifest((ready/'plugin.json').read_bytes())
@@ -1177,7 +1479,9 @@ class Plugins:
                         return
                     if plus.paid(key) and not removing:
                         self.access.require(key)
-                        if not spec.get('preview') and self.plus_catalog.get(key) != spec:
+                        if rollback and self._previous(key)!=spec:
+                            raise ValueError(CHANGED)
+                        if not rollback and not spec.get('preview') and self.plus_catalog.get(key) != spec:
                             raise ValueError(CHANGED if key in self.plus_catalog else WITHDRAWN)
                     elif online:
                         listing = self.official if key in CATALOG else self.catalog
@@ -1193,40 +1497,75 @@ class Plugins:
                         raise ValueError(FOREIGN)
                     replacing = not removing and item['installed'] and not spec.get('local')
                     old = backup if replacing else stage/'previous'
-                    if os.path.lexists(dest):
-                        _inventory(dest, self.active[key])
-                        dest.rename(old)
+                    retain = bool(component and replacing and not rollback and
+                                  self.active[key].get('schema')==runtime.SCHEMA and
+                                  version(spec['version'])>version(item['version']))
+                    clear_previous = (removing or retain or rollback) and plus.paid(key)
+                    scheduler=getattr(self.service,'scheduler',None)
+                    new_media=None
+                    if key=='plus-media' and scheduler and component and enable:
+                        new_media=component.load('media_archive.py').MediaArchive(scheduler)
+                    # Leave the previous slot untouched until the new directory
+                    # is in place. A failed write must not consume the rollback.
                     try:
+                        if os.path.lexists(dest):
+                            _inventory(dest,self.active[key])
+                            dest.rename(old)
                         if not removing:
                             ready.rename(dest)
                         if removing or enable:
                             self._disabled(key).unlink(missing_ok=True)
+                        if clear_previous and os.path.lexists(previous):
+                            if self._previous(key) is None:
+                                previous.rename(self.root/('.recovered-'+os.urandom(12).hex()))
+                            else:
+                                previous.rename(stage/'superseded')
                         if replacing and old.exists():
-                            old.rename(stage/'previous')
-                    except OSError:
-                        if not removing and dest.exists():
+                            old.rename(previous if retain else stage/'previous')
+                    except (OSError,ValueError):
+                        if not removing and not ready.exists() and dest.exists():
                             dest.rename(ready)
-                        if old.exists():
+                        if old.exists() and not dest.exists():
                             old.rename(dest)
+                        if (stage/'superseded').exists() and not os.path.lexists(previous):
+                            (stage/'superseded').rename(previous)
                         raise
-                    if (spec.get('type')=='media' and (removing or not item['installed'])
-                            and getattr(self.service,'scheduler',None)):
-                        self.service.scheduler.media.suspend(key, uninstall=True)
+                    if clear_previous:
+                        item.pop('previousVersion',None)
+                    if retain:
+                        item['previousVersion']=item['version']
+                    if removing or component is None:
+                        self.components.pop(key,None)
+                    else:
+                        self.components[key]=component
+                    if removing and spec.get('type')=='media' and scheduler:
+                        scheduler.media.suspend(key, uninstall=True)
                     if removing:
                         self._reset_accent(key)
                         self.decorations.pop(key,None)
                     elif spec.get('paid') and spec.get('type')=='theme':
                         self.decorations[key] = content
+                    if key=='plus-media' and scheduler:
+                        if removing or not enable or component is None:
+                            scheduler.media=runtime.IdleMedia()
+                        elif new_media:
+                            scheduler.media=new_media
                     self.active[key] = self.official.get(key, spec) if removing else spec
                     self.offers.pop(key, None)
                     item.update(installed=not removing, enabled=enable, checking=False, checkedAt=0,
                                 updateVersion='', checkError='', **details(self.active[key]))
+                    if key=='plus-media':
+                        self._media_enabled=self.enabled(key)
+                    if component and key in self.migrated:
+                        self.migrated.remove(key)
+                        self._persist_migration()
+                    runtime.invalidate(self,key)
         except InterruptedError:
             if not cancel.is_set():
                 error = NETWORK
         except ValueError as exc:
-            error = str(exc) if str(exc) in (INVALID, NETWORK, NO_SPACE, FOREIGN, WITHDRAWN, CHANGED, CHECK_FAILED,
-                                             INCOMPATIBLE, ARCHITECTURE, LOCKED, UNREACHABLE, plus.access.OFFER_ENDED,
+            error = str(exc) if str(exc) in (INVALID, runtime.INVALID, NETWORK, NO_SPACE, FOREIGN, WITHDRAWN, CHANGED, CHECK_FAILED,
+                                             UPGRADE, INCOMPATIBLE, ARCHITECTURE, LOCKED, UNREACHABLE, plus.access.OFFER_ENDED,
                                              plus.access.DOWNLOAD_CHANGED, plus.access.CERTIFICATE_ERROR) else INVALID
         except Exception:
             error = NETWORK if item['phase'] == 'downloading' else '插件操作失败，请检查压缩包、磁盘空间及目录权限。'
@@ -1249,3 +1588,5 @@ class Plugins:
                 item.update(phase='error' if error else 'idle', error=error, progress=0)
                 self.operation = None
                 self._reconcile(key)
+                if key=='plus-media' and getattr(self.service,'scheduler',None):
+                    self.service.scheduler.wake()

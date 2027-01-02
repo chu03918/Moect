@@ -30,3 +30,6 @@ signing-key.pem
 *private*.pem
 publisher-state/
 /ui-publisher/
+
+# Separate annual report component, included only in private local builds.
+/core/group_report/

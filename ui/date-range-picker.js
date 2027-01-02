@@ -6,7 +6,7 @@
   const today = () => new Date(Date.now() + 8 * 3600000);
   const calendar = (year, month, date = 1) => new Date(Date.UTC(year, month, date));
   const day = d => d.toISOString().slice(0, 10);
-  const valid = v => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(v) && !isNaN(Date.parse(v + 'Z'));
+  const valid = v => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(v) && !isNaN(Date.parse(v + 'Z'));
   const chevron = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
   const css = `
     :host{display:inline-block;max-width:100%;font:inherit;color:inherit;--bg:var(--popover,#fff);--fg:var(--popover-foreground,#30283c);--line:var(--border,#e6dfed);--accent:var(--primary,#8163cb);--on-accent:var(--primary-foreground,#fff);--soft:color-mix(in srgb,var(--accent) 9%,var(--bg));--dim:color-mix(in srgb,var(--fg) 56%,var(--bg))}

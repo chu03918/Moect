@@ -29,7 +29,13 @@ class Extensions(unittest.TestCase):
         self.assertEqual('assistant', self.refresh()['type'])
         self.assertFalse(self.svc.plugins.access.active)
         self.assertTrue(self.act('install')['enabled'])
-        self.assertEqual(['校对'],self.svc.call('plus_options', {'id':KEY})['tasks'])
+        options = self.svc.call('plus_options', {'id':KEY})
+        self.assertEqual(['校对'], options['tasks'])
+        self.assertEqual([], options['providers'])
+        self.assertEqual('', self.wait()['runtimeKey'])
+        for action in ('plus_component', 'plus_preview', 'plus_send'):
+            with self.assertRaisesRegex(ValueError, '请先安装并启用'):
+                self.svc.call(action, {'id': KEY})
         self.publish(package=self.build('1.0.1'))
         self.assertEqual('1.0.1', self.refresh()['updateVersion'])
         self.assertEqual('1.0.1', self.act('update',version='1.0.1')['version'])

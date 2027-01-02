@@ -83,6 +83,65 @@ class AccountAssetTests(unittest.TestCase):
             context=patch(name,return_value=self.root/'private-state');context.start();self.addCleanup(context.stop)
         context=patch('core.sticker_cache.discover_emoticon_key',return_value=self.key);context.start();self.addCleanup(context.stop)
 
+    def test_moment_files_follow_timeline_grid_and_filters(self):
+        # Deliberately disagree with tid order, filenames and media IDs.
+        database = Path(self.library['root'])/'sns/sns.db'
+        preview = Path(self.library.get('assets_root') or self.library['root'])/'preview'
+        preview.mkdir(exist_ok=True)
+        grid = ['5','9','1','7','6','3','8','4','2']
+        comment = ('<commentUserList><entry><username>friend</username><content>reply</content>'
+                   '<imageInfo><md5>'+'a'*32+'</md5></imageInfo></entry></commentUserList>')
+        cache = {}
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('DELETE FROM SnsTimeLine')
+            for tid, age, ids in [(30,1,['video']), (20,2,['missing','5']), (10,0,grid)]:
+                media = ''.join(f'<media><id>{key}</id><type>{6 if key=="video" else 2}</type></media>' for key in ids)
+                xml = (f'<TimelineObject><id>{tid}</id><username>{USER}</username><createTime>{1800000000-age}</createTime>'
+                       f'<ContentObject><type>1</type><mediaList>{media}</mediaList></ContentObject>'
+                       f'{comment if tid==10 else ""}</TimelineObject>')
+                db.execute('INSERT INTO SnsTimeLine VALUES (?,?,?,NULL)',(tid,USER,xml))
+        for post in MomentsCatalog(self.library,USER).posts():
+            attachments = [r for c in post['comments'] for r in c['_attachments']]
+            for media in post['media'] + attachments:
+                key = media.get('id','5')
+                if key == 'missing':
+                    continue
+                if key == 'video':
+                    path = preview/'clip.mp4'
+                    path.write_bytes(MP4)
+                else:
+                    path = preview/(key+'.png')
+                    Image.new('RGB',(2,2),(int(key),0,0)).save(path)
+                cache[MomentResources.media_key(media)] = dict(status='available',resources=[
+                    dict(kind=media['kind'],path=path.name,status='available')])
+        (preview/'media.json').write_text(json.dumps(cache),encoding='utf-8')
+        for mode, options, expected in [('all',{},grid+['video','5']),
+                                       ('images',{'includeVideos':False},grid+['5']),
+                                       ('videos',{'includeImages':False},['video'])]:
+            folder = self.root/mode
+            folder.mkdir()
+            with patch('core.account_exporting.export_worker_limit',return_value=3 if mode=='all' else 1), \
+                 patch.object(MomentResources,'local_candidates',return_value=[]):
+                export_moments(self.archive,self.library,options,folder,ASSETS,lambda *_:None,lambda:None,lambda _:None)
+            items = json.loads((folder/'data.json').read_text('utf-8'))['items']
+            self.assertEqual([p['id'] for p in items],['10','30','20'])
+            files = [r for p in items for r in p['resources']]
+            self.assertEqual(len(files),len(expected))
+            html = (folder/'index.html').read_text('utf-8')
+            for i,(resource,key) in enumerate(zip(files,expected),1):
+                original = preview/('clip.mp4' if key=='video' else key+'.png')
+                name = str(i)+original.suffix
+                self.assertEqual(resource['name'],name)
+                self.assertEqual(resource['path'],'resources/'+resource['kind']+'/'+name)
+                self.assertIn(resource['path'],html)
+                self.assertEqual((folder/resource['path']).read_bytes(),original.read_bytes())
+            if mode!='videos':
+                path = items[0]['comments'][0]['resources'][0]['path']
+                self.assertEqual(path,'resources/comment/1.png')
+                self.assertEqual((folder/path).read_bytes(),(preview/'5.png').read_bytes())
+            self.assertEqual(len([p for p in (folder/'resources').rglob('*') if p.is_file()]),
+                             len(files)+(mode!='videos'))
+
     def test_catalog_uses_favorite_order_and_real_installed_package_members(self):
         catalog=StickerCatalog(self.library)
         self.assertEqual([g['name'] for g in catalog.groups],['收藏的表情','合成专辑'])

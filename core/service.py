@@ -232,7 +232,13 @@ def options_from(payload):
     for key, value, tail in [('start', start, 'T00:00:00'), ('end', payload.get('end'), 'T23:59:59')]:
         if value:
             value=str(value)
-            normalized=value[:16]+(':00' if key=='start' else ':59') if 'T' in value else value[:10]+tail
+            if 'T' not in value:
+                normalized = value[:10] + tail
+            elif len(value) == 19 and value[16] == ':':
+                # Annual reports can open a session at an exact second.
+                normalized = value
+            else:
+                normalized = value[:16] + (':00' if key == 'start' else ':59')
             result[key] = int(datetime.fromisoformat(normalized).replace(
                 tzinfo=WECHAT_TIME_ZONE).timestamp())
     # Keep the inclusive bounds used by existing archives, including fractional seconds.
@@ -2245,6 +2251,8 @@ class Service:
             changes['accent'] = accent
         with self.lock:
             if changes.get('group_annual_enabled'):
+                from .annual_group import require_engine
+                require_engine()
                 self.plugins.access.require_group()
             if any(self.config[key] != value for key, value in changes.items()):
                 self._save_changes(**changes)
@@ -2435,6 +2443,7 @@ class Service:
         if action == 'close_status' or action.startswith('schedule_'):
             return self.scheduler.call(action, payload)
         if action.startswith('plus_media_'):
+            self.plugins._access_changed()
             return self.scheduler.media.call(action, payload)
         if action.startswith('plus_'):
             return plugin_features.call(self,action,payload)
@@ -2456,7 +2465,7 @@ class Service:
             self.plugins.start_plus()
         if action == 'plugin_refresh':
             return self.plugins.check_all()
-        if action in ('plugin_install', 'plugin_cancel', 'plugin_toggle', 'plugin_uninstall', 'plugin_check', 'plugin_update'):
+        if action in ('plugin_install', 'plugin_cancel', 'plugin_toggle', 'plugin_uninstall', 'plugin_check', 'plugin_update', 'plugin_rollback'):
             return self.plugins.perform(action, payload)
         handlers={'state':self.state, 'demo':self.demo, 'return_from_demo':self.return_from_demo,'detect':self.detect,
                   'task_moment_months':lambda:self.task_moment_months(payload.get('id')),

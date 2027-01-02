@@ -108,8 +108,9 @@ class SocialExportTests(unittest.TestCase):
         posts=json.loads((folder/'data.json').read_text(encoding='utf-8'))['items']
         self.assertEqual([post['id'] for post in posts],['101','100'])
         first,second=[post['resources'][0]['path'] for post in posts]
-        self.assertEqual(first,second)
+        self.assertEqual((first,second),('resources/image/1.png','resources/image/2.png'))
         self.assertEqual((folder/first).read_bytes(),PNG)
+        self.assertEqual((folder/second).read_bytes(),PNG)
         self.assertFalse(list(folder.glob('.media-*')))
 
     def test_moments_preview_and_export_without_dates_are_local_and_do_not_enqueue_refresh(self):

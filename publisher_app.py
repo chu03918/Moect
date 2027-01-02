@@ -71,6 +71,22 @@ class Api:
                 from System.Drawing import ColorTranslator
                 window.native.Invoke(Action(lambda:setattr(window.native,'BackColor',ColorTranslator.FromHtml(service.appearance()['background']))))
             elif action=='publisher_preview_image':result=service.preview_image(payload.get('source'))
+            elif action=='publisher_components':
+                import hashlib,subprocess
+                if self._verification:
+                    raise ValueError('验证模式下不会启动管理工具。')
+                pin=BASE/'operator.sha256'
+                if not pin.is_file():
+                    raise ValueError('请从同一批构建的管理工具中打开独立插件授权中心。')
+                folder=Path(sys.executable).resolve().parent
+                companion=folder/'Moect授权中心.exe'
+                if not companion.is_file() or companion.resolve()!=companion:
+                    raise ValueError('请将配套的 Moect授权中心.exe 放在发布中心旁边。')
+                with companion.open('rb') as stream:
+                    if hashlib.file_digest(stream,'sha256').hexdigest()!=pin.read_text('ascii').strip():
+                        raise ValueError('管理工具版本不匹配，请使用同一批构建的授权中心。')
+                subprocess.Popen([str(companion)],cwd=folder,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT='1'))
+                result={'ok':True}
             elif action=='publisher_open_storage':os.startfile(str(service.root));result={'ok':True}
             elif action=='publisher_open_link':os.startfile(web_url(payload.get('url')));result={'ok':True}
             elif action=='publisher_choose':

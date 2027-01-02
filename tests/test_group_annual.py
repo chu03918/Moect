@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from core import annual, annual_stats
-from core.group_report import events, stats
+from importlib.util import find_spec
 from core.service import Service
 from core.plugin_access import Offer, GROUP_REPORT
 from tests.test_annual import SESSION, Wx4Data, start, synthetic_library
@@ -18,6 +18,14 @@ from tests.test_annual import SESSION, Wx4Data, start, synthetic_library
 ROOT = Path(__file__).resolve().parents[1]
 
 
+HAS_GROUP_REPORT = find_spec('core.group_report') is not None
+if HAS_GROUP_REPORT:
+    from core.group_report import events, stats
+
+requires_engine = unittest.skipUnless(HAS_GROUP_REPORT, 'Optional group engine not present')
+
+
+@requires_engine
 class GroupAnnualTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -153,6 +161,7 @@ class GroupAnnualTests(unittest.TestCase):
 
 
 class GroupAnnualStatsTests(unittest.TestCase):
+    @requires_engine
     def test_group_counts_missing_identity_and_repeated_lines(self):
         ctx = stats.GroupContext(SESSION)
         t = start(2024)
@@ -165,6 +174,7 @@ class GroupAnnualStatsTests(unittest.TestCase):
         self.assertEqual(result['repeats'], [dict(text='同一句', runs=2)])
         self.assertEqual(len(set(row['name'] for row in result['talkers'])), 3)
 
+    @requires_engine
     def test_join_template_and_voice_limits(self):
         event = events.parse_system_event(
             '<template><![CDATA[你邀请$names$加入了群聊]]></template>'

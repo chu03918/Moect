@@ -1,0 +1,3 @@
+# Separate annual report component, included only in private local builds.
+core/group_report export-ignore
+core/group_report/** export-ignore

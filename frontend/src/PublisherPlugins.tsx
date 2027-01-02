@@ -32,6 +32,7 @@ type Payload = {kind:string; [k:string]:unknown}
 type Confirm = {title:string; text:string; detail:string; label:string; payload:Payload; digest?:string}
 type Props = {
   state:{plugins?:Directory; setup_error?:string; job?:{kind:string}}
+  independent:()=>void
   startupError?:string
   busy:boolean; execute:(payload:Payload)=>void; openLink:(url:string)=>void
 }
@@ -106,7 +107,7 @@ function ConfirmDialog({action,submit,cancel}:{action:Confirm; submit:()=>void; 
   </dialog>
 }
 
-export function PublisherPlugins({state,busy,execute,openLink,startupError}:Props) {
+export function PublisherPlugins({state,busy,execute,openLink,startupError,independent}:Props) {
   const {reviews=[],entries=[],history=[],officials=[],checked,revision=0,loaded,catalogError,reviewError,updateError,updateCheckedAt}=state?.plugins||{}
   const [tab,setTab]=useState<typeof tabs[number][0]>('reviews')
   const [filter,setFilter]=useState<Review['status']>('pending')
@@ -199,6 +200,7 @@ export function PublisherPlugins({state,busy,execute,openLink,startupError}:Prop
     <div className="pub-heading">
       <div><div className="pub-eyebrow">MOECT PLUGINS</div><h1>插件管理</h1></div>
       <div className="pub-actions">
+        <button className="pub-button secondary" disabled={busy} onClick={independent} title="在授权中心管理独立插件的审核、版本和上架状态"><ShieldCheck size={15}/>独立插件<ArrowUpRight size={13}/></button>
         {tab==='reviews'&&<button className="pub-button secondary" onClick={()=>openLink(checksUrl)}><Github size={15}/>投稿检查<ArrowUpRight size={13}/></button>}
         {tab==='catalog'&&<button className="pub-button secondary" disabled={busy} onClick={()=>checkUpdates()}>
           <RefreshCw size={15} className={checking&&!checkId?'pub-spin':''}/>检查全部更新

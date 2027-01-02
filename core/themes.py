@@ -56,8 +56,30 @@ def archive_theme(value=None):
     return dict(mode=mode, accent=accent if isinstance(accent, str) and accent in ACCENT_IDS else 'violet')
 
 
+def festival_script(theme, *, annual=False):
+    """Only the application-signed renderer may run. Recipes never supply code."""
+    key = theme.get('accent')
+    scene = theme.get('decoration')
+    if not isinstance(key,str) or not scene:
+        return ''
+    try:
+        renderer=getattr(scene,'_component',None)
+        if not renderer or renderer.name!='festival' or key!='plugin:'+renderer.ident:
+            return ''
+        source=renderer.files['festival.js']
+    except (ImportError, OSError, ValueError):
+        return ''
+    if not source or '</script' in source.lower():
+        return ''
+    target = "document.getElementById('annual')" if annual else 'document.body'
+    surface = 'annual' if annual else 'archive'
+    dark = 'true' if theme['mode'] == 'dark' else 'false'
+    return (f'\n{source}\n;window.MoectFestival.mount({target},"{key}",'
+            f'{{surface:"{surface}",dark:{dark}}});\n')
+
+
 def theme_archive(template,theme=None,*,annual=False):
-    """Color CSS only; message text, SVG payloads and transfer status keep intact."""
+    """Apply a palette and optional signed scene, leaving message payloads intact."""
     import re
     theme=archive_theme(theme)
     extra = ((theme['accent'], '', *theme['colors']),) if 'colors' in theme else ()
@@ -93,7 +115,14 @@ def theme_archive(template,theme=None,*,annual=False):
             decorated[0]=True
         return match.group(1)+variables+css+match.group(3)
     decorated=[False]
-    return re.sub(r'(<style\b[^>]*>)(.*?)(</style>)',style,template,flags=re.S|re.I)
+    rendered = re.sub(r'(<style\b[^>]*>)(.*?)(</style>)',style,template,flags=re.S|re.I)
+    if not annual and decorated[0] and 'http-equiv="refresh"' not in rendered.lower():
+        script = festival_script(theme)
+        if script:
+            tag = '<script type="module">'+script+'</script>'
+            end = rendered.lower().rfind('</html>')
+            return rendered+tag if end < 0 else rendered[:end]+tag+rendered[end:]
+    return rendered
 
 
 def archive_viewer_template(assets, filename, theme=None):

@@ -52,7 +52,7 @@ Windows 版的 `MoectMCP.exe` 和 `Moect.exe` 共用同目录的 `_internal` 文
 
 ## 年报、检索与导出
 
-- `annual_report` 支持个人、双人、群聊年报及群时间线，按插件页开关生效，返回统计数据。只有显式设置 `phrases=true` 才会在群年报里附上高频原话。
+- `annual_report` 支持个人、双人、群聊年报及群时间线，按插件页开关生效，返回统计数据。传入 `year=0` 可从当前时刻往前统计一年，传入具体年份则按自然年统计，均使用北京时间。只有显式设置 `phrases=true` 才会在群年报里附上高频原话。
 - `discover_messages` 搜索文字、媒体或知识库。默认只查原文，指定 `list_local_models` 中的本机 Ollama 模型后，可用向量检索或生成带来源的回答。每页最多 30 条，普通搜索可用返回的 `cursor` 翻页。
 - `list_group_members` 获取成员和历史发言人。`list_collections` 读取分组，`contact_changes` 仅返回用户在当前账号主动开启的记录。缺少账号标识的本地备份无法确认这些历史信息的归属，MCP 不提供对应的跨次记录。
 - `list_exports` 查询任务，`inspect_export` 查看附件明细或校验归档。授权不完整的批量任务不会显示。年报等旧任务若缺少账号归属信息也会跳过。

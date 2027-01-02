@@ -2,8 +2,9 @@
 
 import base64
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
+from importlib.util import find_spec
 import io
 import re
 import sqlite3
@@ -11,7 +12,6 @@ import sqlite3
 from wx4 import WECHAT_TIME_ZONE
 from .demo import DemoArchive
 from .export_options import is_system_message
-from .group_report import events, render, stats
 from .inline_faces import face_catalog
 
 
@@ -20,12 +20,25 @@ _AT = re.compile(r'@([^\s@\u2005]{1,32})(?=\s|$)')
 _ID = re.compile(r'wxid_|@chatroom|local-msg:')
 
 
+def available():
+    # The public client may be built without the optional group engine.
+    module = find_spec(__package__ + '.group_report')
+    return module is not None and module.origin is not None
+
+
+def require_engine():
+    if not available():
+        raise ValueError('当前构建未包含群聊年报组件。')
+
+
 def _display(name, uid):
     name = name.strip() if isinstance(name, str) else ''
     return '' if name in ('', uid, uid.removesuffix('@chatroom')) or _ID.search(name) else name[:48]
 
 
-def _context(archive, session, year):
+def _context(archive, session, period):
+    from .group_report import stats
+
     uid = session['username']
     data = getattr(archive, 'data', None)
     room = getattr(data, 'rooms', {}).get(uid, {})
@@ -34,8 +47,8 @@ def _context(archive, session, year):
         name=_display(session['display'], uid),
         member_count=room.get('_member_count', 0),
         self_username='demo_me' if isinstance(archive, DemoArchive) else getattr(data, 'wxid', ''),
-        start=datetime(year, 1, 1, tzinfo=WECHAT_TIME_ZONE),
-        end=datetime(year + 1, 1, 1, tzinfo=WECHAT_TIME_ZONE),
+        start=period.first,
+        end=period.last + timedelta(seconds=1),
     )
     for member in getattr(data, 'room_members', {}).get(uid, ()):
         info = getattr(data, 'contacts', {}).get(member, {})
@@ -49,6 +62,8 @@ def _context(archive, session, year):
 
 
 def _stream(archive, ctx, names, bounds, check):
+    from .group_report import events, stats
+
     demo = isinstance(archive, DemoArchive)
     ambiguous = {m.name for m in ctx.members.values() if m.name and not names.user(m.name)}
 
@@ -156,17 +171,23 @@ def _assets(archive, assets, result, check):
     return {'avatars': avatars, 'emoji': emoji}
 
 
-def group_stats(archive, session, year, bounds, check, phrases):
-    ctx = _context(archive, session, year)
+def group_stats(archive, session, period, check, phrases):
+    require_engine()
+    from .group_report import stats
+
+    ctx = _context(archive, session, period)
     names = stats.Names(ctx, {})
-    with closing(_stream(archive, ctx, names, bounds, check)) as messages:
+    with closing(_stream(archive, ctx, names, period.bounds, check)) as messages:
         return stats.compute(messages, ctx, phrases_enabled=phrases, names=names)
 
 
-def build_group(archive, session, year, bounds, check, assets):
-    data = group_stats(archive, session, year, bounds, check, phrases=True)
+def build_group(archive, session, period, check, assets):
+    from .group_report import render
+
+    year = period.year
+    data = group_stats(archive, session, period, check, phrases=True)
     total = data['overview']['total']
-    data.update(year=year, generatedAt=datetime.now(WECHAT_TIME_ZONE).strftime('%Y-%m-%d'))
+    data.update(year=year, rolling=not year, generatedAt=datetime.now(WECHAT_TIME_ZONE).strftime('%Y-%m-%d'))
     media = _assets(archive, assets, data, check)
     check(True)
     return dict(

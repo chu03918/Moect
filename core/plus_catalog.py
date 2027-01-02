@@ -1,4 +1,4 @@
-"""Signed, data-only paid listings. No remote links or user-supplied scripts."""
+"""Authenticated listings. First-party components also require an independent code signature."""
 import base64
 import hashlib
 from http.client import IncompleteRead
@@ -9,8 +9,10 @@ from . import plugin_access as access, plugin_contract as contract
 from .online_protocol import digest, signed_payload
 from .plugin_spec import _unique
 from .paths import is_link
+from . import premium_runtime as runtime
 
 CHANNEL = '@plus'
+MODEL_SCHEMA = 'moect-model/2'
 PREFIX = 'plus-'
 PREVIEW = 'plus-preview-'
 MAX_PREVIEW = 4*1024*1024
@@ -39,10 +41,17 @@ def receipt(envelope):
 def _verified(spec,envelope,*,listing=False):
     info=contract.describe(spec)
     key,kind=info['id'],info['type']
+    schema=spec['schema']
+    model=schema==MODEL_SCHEMA
     if (not re.fullmatch(r'plus-[a-z][a-z0-9-]{1,33}',key) or len(_bytes(envelope))>32768
-            or not re.fullmatch(r'moect-extension/[1-9][0-9]{0,3}',spec['schema'])):
+            or (model and contract.ENGINES.get(key)!=kind)
+            or (not model and not re.fullmatch(r'moect-extension/[1-9][0-9]{0,3}',schema))):
         raise ValueError()
-    if spec['schema']!='moect-extension/1' or (kind not in contract.DATA and contract.ENGINES.get(key)!=kind):
+    # Native model revisions keep their existing file allowlist and worker ABI.
+    component=schema==runtime.SCHEMA
+    if ((component and (kind not in runtime.GROUPS or spec.get('preview') or key.startswith(PREVIEW)
+                        or (kind=='media' and key!='plus-media')))
+            or (not component and not model and (schema!='moect-extension/1' or (kind not in contract.DATA and contract.ENGINES.get(key)!=kind)))):
         if listing and not key.startswith(PREVIEW):
             return contract.display_only(info,True)
         raise ValueError('请更新 Moect 后使用该插件。')
@@ -65,6 +74,10 @@ def _verified(spec,envelope,*,listing=False):
                 raise ValueError()
     files = spec['files']
     required = CORE | {'voice':VOICE_FILES,'bge':BGE_FILES}.get(kind,set())
+    if component:
+        required=required | {'component.mext'}
+        if not 64 < files['component.mext'][0] <= runtime.LIMIT:
+            raise ValueError()
     if spec.get('preview'):
         required = required | {'sticker.png'}
         if not 0 < files['sticker.png'][0] <= MAX_PREVIEW:
@@ -87,6 +100,12 @@ def _verified(spec,envelope,*,listing=False):
     return dict(spec,paid=True,receipt=_bytes(envelope))
 
 
+def legacy_recipe(spec):
+    # V1 native engines have their own stable ABI. Local previews are not listings.
+    return (spec.get('schema')=='moect-extension/1' and not spec.get('preview')
+            and spec.get('type') in contract.DATA)
+
+
 def parse(raw):
     if len(raw)>MAX_STORE:
         raise ValueError()
@@ -95,18 +114,21 @@ def parse(raw):
             or listing['revision']<0 or not isinstance(listing['plugins'],list) or len(listing['plugins'])>120):
         raise ValueError()
     specs={}
+    ready = listing.get('runtime') == 2
     for data in listing['plugins']:
         try:
             spec=_verified(signed_payload(data,access.PUBLISHER),data,listing=True)
-            if spec.get('preview'):
+            if spec.get('preview') or legacy_recipe(spec):
                 continue
+            # Accept the first independent catalog format before the marker existed.
+            ready = ready or spec.get('schema') in (runtime.SCHEMA, MODEL_SCHEMA)
         except (KeyError,ValueError,TypeError,IndexError,AttributeError):
             # A future capability must not disable existing compatible items.
             continue
         if spec['id'] in specs:
             raise ValueError()
         specs[spec['id']]=spec
-    return listing['revision'], access.store_url(listing.get('store')), specs, _offer(listing)
+    return listing['revision'], access.store_url(listing.get('store')), specs, _offer(listing), ready
 
 
 def _offer(listing):
@@ -143,7 +165,7 @@ def require_group(root):
     grant=access.Access(root)
     if not grant.active:
         try:
-            grant.offer = cached(grant.path/'catalog.json')[3] or access.Offer()
+            grant.offer = cached(grant.path/('catalog-v2.json' if (grant.path/'catalog-v2.json').is_file() else 'catalog.json'))[3] or access.Offer()
         except (OSError,ValueError,KeyError,TypeError,AttributeError,RecursionError):
             pass
     grant.require_group()
@@ -185,7 +207,7 @@ def content(root,spec):
         with meta.open('rb') as stream:
             manifest=stream.read(4097)
         if (len(manifest)>4096 or hashlib.sha256(manifest).hexdigest()!=spec['files']['plugin.json'][1]
-                or json.loads(manifest,object_pairs_hook=_unique)!=dict(schema='moect-plus/1',
+                or json.loads(manifest,object_pairs_hook=_unique)!=dict(schema='moect-plus/2' if spec.get('schema')==runtime.SCHEMA else 'moect-plus/1',
                   id=spec['id'],type=spec['type'],version=spec['version'])):
             raise ValueError('插件信息与签名不符。')
     data=contract.validate_recipe(spec['type'],raw)

@@ -2,10 +2,11 @@
 import math
 import re
 from typing import Any, Optional
-from calendar import isleap
 from collections import Counter
 from datetime import date, timedelta
 from time import time
+
+from .annual_period import AnnualPeriod
 
 
 _DAY = 86400
@@ -307,18 +308,24 @@ def _calendar(dates, counts):
 
 
 def build_report(year, sessions, mode):
-    """Consume (session, ascending message iterator) pairs for one UTC+8 year.
+    """Consume (session, ascending message iterator) pairs for one UTC+8 period.
 
     Directional arrays use [owner, friend]. Unknown senders count towards
     totals, but neither start a conversation for somebody nor bridge a reply.
     """
     if mode not in ('personal', 'pair'):
         raise ValueError('未知年报类型')
-    first_day = date(year, 1, 1)
-    dates = [first_day + timedelta(days=d) for d in range(365 + isleap(year))]
+    period = year if isinstance(year, AnnualPeriod) else AnnualPeriod.calendar(year)
+    year = period.year
+    first_day, last_day = period.first.date(), period.last.date()
+    dates = [first_day + timedelta(days=d) for d in range((last_day - first_day).days + 1)]
+    # Day zero starts at midnight, independently of the first second counted.
     start = (first_day - date(1970, 1, 1)).days * _DAY - _UTC8
-    end = start + len(dates) * _DAY
-    finished = end <= time()
+    lower, upper = int(period.first.timestamp()), int(period.last.timestamp())
+    finished = bool(year) and upper + 1 <= time()
+    # Keep partial endpoint months distinct, even when both are January.
+    month_of_day = [(d.year - first_day.year) * 12 + d.month - first_day.month for d in dates]
+    num_months = month_of_day[-1] + 1
 
     def formatted(timestamp):
         if timestamp is None:
@@ -336,7 +343,7 @@ def build_report(year, sessions, mode):
     first = last = None
     friends = groups = retained = 0
     top_friends, top_groups = [], []
-    monthly_friends, fast_friends = [None] * 12, [None, None]
+    monthly_friends, fast_friends = [None] * num_months, [None, None]
     bonds = dict(longest=None, mutual=None, streak=None, quieter=None)
     pair = _Pair() if mode == 'pair' else None
     expression_stats = [_ExpressionStats() for _ in range(2 if pair else 1)]
@@ -351,12 +358,12 @@ def build_report(year, sessions, mode):
             raise ValueError('双人年报仅支持单个私聊会话')
         dialog = None if group or unresolved else pair or _Pair()
         count = sent = active = run = best_run = 0
-        monthly = [0] * 12
+        monthly = [0] * num_months
         previous_day = None
 
         for row in messages:
             timestamp, kind = row['create_time'], row['kind']
-            if type(timestamp) is not int or not start <= timestamp < end or kind == 'system':
+            if type(timestamp) is not int or not lower <= timestamp <= upper or kind == 'system':
                 continue
             if first is None or timestamp < first:
                 first = timestamp
@@ -371,7 +378,7 @@ def build_report(year, sessions, mode):
                 previous_day = day
             count += 1
             daily[day] += 1
-            monthly[dates[day].month-1] += 1
+            monthly[month_of_day[day]] += 1
             heatmap[dates[day].weekday()][hour] += 1
             kinds[_KINDS.get(kind, '其他')] += 1
             outgoing = row.get('is_sender')
@@ -424,9 +431,9 @@ def build_report(year, sessions, mode):
         del top[_TOP:]
 
     days, streak, peak = _calendar(dates, daily)
-    months = [0] * 12
-    for when, n in zip(dates, daily):
-        months[when.month-1] += n
+    months = [0] * num_months
+    for month, n in zip(month_of_day, daily):
+        months[month] += n
     hours = [sum(column) for column in zip(*heatmap)]
     return dict(
         year=year, mode=mode, total=sum(directions), sent=directions[0], received=directions[1],

@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from importlib.util import find_spec
 from PIL import Image
 from playwright.sync_api import expect
 from core.service import Service
@@ -236,6 +237,79 @@ class AnnualUiTests(unittest.TestCase):
         self.assertFalse(self.errors)
 
 
+    def test_rolling_year(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from wx4 import WECHAT_TIME_ZONE
+        now=datetime(2027,9,15,23,12,34,tzinfo=WECHAT_TIME_ZONE)
+        self.enterContext(patch('core.annual_period._now',return_value=now))
+        group = find_spec('core.group_report') is not None
+        self.svc.settings(dict(annual_enabled=True,group_annual_enabled=group))
+        p=self.page
+        p.clock.set_fixed_time(now)
+        # Include a more recent calendar year in the selector. The demo messages
+        # themselves are in October 2026 and exercise the real rolling filter.
+        p.add_init_script("""document.addEventListener('DOMContentLoaded',()=>{
+          const call=window.pywebview.api.invoke
+          window.pywebview.api.invoke=async (action,payload)=>{
+            const response=await call(action,payload)
+            if(action==='annual_options'&&response.result)response.result.years.unshift(2027)
+            return response
+          }
+        },{once:true})""")
+        p.reload()
+        nav=p.locator('#nav-annual')
+        nav.click()
+        btn=lambda s:p.get_by_role('button',name=s,exact=True)
+        btn('选择年份，2026 年').click()
+        expect(p.get_by_role('menuitem',name='2027 年')).to_be_visible()
+        p.get_by_role('menuitem',name='最近一年').click()
+        expect(p.locator('.cover .rolling-dates')).to_have_text('2026.09.15 — 2027.09.15')
+        btn('生成个人年报').click()
+        expect(p.locator('.bars button')).to_have_count(13)
+        expect(p.locator('.bars button').first).to_have_attribute('title','2026 年 9 月')
+        expect(p.locator('.bars button').last).to_have_attribute('title','2027 年 9 月')
+        btn('日历').click()
+        dates=p.locator('.calendar .cell')
+        expect(dates).to_have_count(366)
+        expect(dates.first).to_have_attribute('data-d','2026-09-15')
+        expect(dates.last).to_have_attribute('data-d','2027-09-15')
+        btn('印记').click()
+        expect(p.locator('.constellation text')).to_have_count(13)
+        self.verify_scene(p,'印记')
+        btn('常聊').click()
+        p.get_by_role('article').get_by_role('button',name='双人年报').first.click()
+        expect(p.locator('.story > header .who')).to_contain_text('最近一年')
+        btn('默契').click()
+        btn('预览会话').click()
+        expect(p.get_by_role('dialog')).to_contain_text('9 条消息')
+        self.assertEqual(self.preview_requests[-1]['filter']['startTime'],int(now.replace(year=2026).timestamp())*1000)
+        self.assertEqual(self.preview_requests[-1]['filter']['endTime'],int(now.timestamp())*1000+999)
+        p.keyboard.press('Escape')
+        expect(p.get_by_role('dialog')).to_have_count(0)
+        btn('导出这一年的会话').click()
+        expect(p.get_by_role('dialog')).to_contain_text('2026-09-15 23:12:34 至 2027-09-15 23:12:34')
+        p.keyboard.press('Escape')
+        expect(p.get_by_role('dialog')).to_have_count(0)
+        btn('返回').click()
+        expect(p.get_by_role('article',name='常聊')).to_be_visible()
+        btn('返回').click()
+        if group:
+            btn('群聊年报').click()
+            expect(btn('选择年份，最近一年')).to_be_visible()
+            btn('选择群聊').click()
+            picker=p.get_by_role('dialog',name='选择群聊')
+            expect(picker).to_contain_text('最近一年')
+            picker.get_by_role('button',name='周末出走计划 demo_design@chatroom').click()
+            btn('生成群聊年报').click()
+            expect(p.locator('.pg-cover.on')).to_contain_text('周末出走计划')
+            expect(p.locator('.book-shell > header .who')).to_contain_text('最近一年')
+        p.locator('#nav-overview').click()
+        nav.click()
+        expect(btn('选择年份，2026 年')).to_be_visible()
+        self.assertFalse(self.errors)
+
+    @unittest.skipUnless(find_spec('core.group_report') is not None, 'Optional group engine not present')
     def test_group_recap(self):
         p = self.page
         p.set_default_timeout(5500)

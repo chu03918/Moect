@@ -1,3 +1,4 @@
+import {useScene} from './ExtensionPanel'
 import {useEffect, useRef, useState} from 'react'
 import {SegmentedControl} from '@/components/ui/segmented-control'
 import {BookOpen, Calendar, ChevronDown, Search, User, Users, UsersRound, X} from 'lucide-react'
@@ -13,10 +14,12 @@ type Friend={username:string;display:string;years:number[]}
 type Mode='personal'|'pair'|'group'
 type HomeControls={years:number[];year:number;select:(year:number)=>void;mode:Mode;selectMode:(mode:Mode)=>void}
 type Picker={group:boolean;list:Friend[];year:number;select:(id:string)=>void}
-type Props={style?:React.CSSProperties;scope?:string;personalEnabled?:boolean;groupEnabled?:boolean;onSaved:()=>void;onConnect:()=>void;onPreview:(id:string,year:number,day?:string)=>void;onExport:(id:string,year:number)=>void}
+type ReportFilter={start:string;end:string}
+const yearLabel=(year:number)=>year===0?'最近一年':year+' 年'
+type Props={sceneId?:string;dark?:boolean;style?:React.CSSProperties;scope?:string;personalEnabled?:boolean;groupEnabled?:boolean;onSaved:()=>void;onConnect:()=>void;onPreview:(id:string,filter:ReportFilter)=>void;onExport:(id:string,filter:ReportFilter)=>void}
 let sequence=0
 
-export function AnnualPage({style,scope,personalEnabled=true,groupEnabled=false,onConnect,onPreview,onExport,onSaved}:Props) {
+export function AnnualPage({sceneId,dark,style,scope,personalEnabled=true,groupEnabled=false,onConnect,onPreview,onExport,onSaved}:Props) {
   const surface=useRef<HTMLDivElement>(null)
   const updateGroup=useRef<((enabled:boolean)=>void)|undefined>(undefined)
   const [home,setHome]=useState<HomeControls>()
@@ -48,12 +51,12 @@ export function AnnualPage({style,scope,personalEnabled=true,groupEnabled=false,
     updateGroup.current=mountReport(root,{
       personalEnabled,groupEnabled,
       signal:lifetime.signal, cancel,
-      options:()=>request('annual_options'),
+      options:()=>request('annual_options',{includeRolling:true}),
       homeControls:setHome,
       generate:(params:object)=>request('annual_report',params),
       pick:(list:Friend[],year:number,select:Picker['select'],group:boolean)=>{setQuery('');setLimit(100);setPicker({list,year,select,group})},
-      preview:(id:string,year:number,day?:string)=>actions.current.onPreview(id,year,day),
-      exportYear:(id:string,year:number)=>actions.current.onExport(id,year),
+      preview:(id:string,filter:ReportFilter)=>actions.current.onPreview(id,filter),
+      exportYear:(id:string,filter:ReportFilter)=>actions.current.onExport(id,filter),
       save:async(params:{reportId:string;png?:string})=>{
         await call(params.png?'annual_save':'annual_export',{...params,scope})
         onSaved()
@@ -66,6 +69,7 @@ export function AnnualPage({style,scope,personalEnabled=true,groupEnabled=false,
     if(!groupEnabled)setPicker(prev=>prev?.group?undefined:prev)
     updateGroup.current?.(groupEnabled)
   },[groupEnabled])
+  useScene(scope?sceneId:undefined,!!dark,'annual',surface)
   if(!scope)return <div className="grid h-full place-content-center justify-items-center gap-4 p-8 text-center">
     <BookOpen className="size-9 text-primary"/><h2 className="font-semibold">打开会话归档，回顾这一年</h2>
     <Button className="rounded-full" onClick={onConnect}>{sourceLabel}</Button>
@@ -83,18 +87,18 @@ export function AnnualPage({style,scope,personalEnabled=true,groupEnabled=false,
         ]}/>}
       {home&&<PillDropdown frosted align="start" value={String(home.year)}
         menuClassName="min-w-0 w-[var(--radix-dropdown-menu-trigger-width)] max-h-[min(214px,var(--radix-dropdown-menu-content-available-height))] overscroll-contain [&_[role=menuitem]]:h-[34px]"
-        options={home.years.map(y=>({value:String(y),label:y+' 年'}))}
+        options={home.years.map(y=>({value:String(y),label:yearLabel(y)}))}
         onChange={value=>home.select(Number(value))}
-        trigger={<button slot="year" type="button" aria-label={'选择年份，'+home.year+' 年'}
+        trigger={<button slot="year" type="button" aria-label={'选择年份，'+yearLabel(home.year)}
           className="flex h-full items-center gap-2 rounded-full border border-primary/15 bg-card px-[15px] text-sm font-medium whitespace-nowrap transition-colors hover:bg-primary/10 data-[state=open]:bg-primary/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-          <Calendar size={17} strokeWidth={1.7} className="text-primary"/>{home.year} 年<ChevronDown size={17} className="text-primary"/>
+          <Calendar size={17} strokeWidth={1.7} className="text-primary"/>{yearLabel(home.year)}<ChevronDown size={17} className="text-primary"/>
         </button>}/>}
     </div>
     <Dialog open={!!picker} onOpenChange={open=>{if(!open)setPicker(undefined)}}>
       <DialogContent frosted className="flex max-h-[min(76vh,34rem)] w-[calc(100%_-_2rem)] max-w-md flex-col gap-4 p-6">
         <div className="flex items-center justify-between"><DialogTitle>选择{kind}</DialogTitle>
           <Button size="icon" variant="ghost" aria-label="关闭" onClick={()=>setPicker(undefined)}><X/></Button></div>
-        <DialogDescription>仅显示 {picker?.year} 年有聊天记录的{kind}</DialogDescription>
+        <DialogDescription>仅显示 {picker&&yearLabel(picker.year)} 有聊天记录的{kind}</DialogDescription>
         <label className="flex items-center gap-2 rounded-full bg-primary/6 px-4 py-2.5 text-sm"><Search className="size-4 text-muted-foreground"/><input autoFocus aria-label={'搜索'+kind} placeholder={picker?.group?'搜索群名或群号':'搜索昵称、备注或账号'} value={query} onChange={e=>{setQuery(e.target.value);setLimit(100)}} className="min-w-0 flex-1 bg-transparent outline-none"/></label>
         <div className="min-h-0 overflow-y-auto overscroll-contain" key={term}>
           {choices?.slice(0,limit).map(f=><button key={f.username} className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-primary/8 focus-visible:bg-primary/8" onClick={()=>{setPicker(undefined);picker?.select(f.username)}}>

@@ -3,7 +3,7 @@ export function mountReport(root, api) {
   const num = n => Number(n).toLocaleString('zh-CN')
   const share = n => n&&n*100/report.total<.05?'＜0.1%':(n*100/report.total).toFixed(1)+'%'
   const pad = n => String(n).padStart(2,'0')
-  const date = s => s ? Number(s.slice(5,7))+' 月 '+Number(s.slice(8,10))+' 日' : '—'
+  const date = s => s ? report.range?s.replaceAll('-','.'):Number(s.slice(5,7))+' 月 '+Number(s.slice(8,10))+' 日' : '—'
   const elapsed = n => n==null?'无样本':n>=60?Math.floor(n/60)+' 分 '+Math.floor(n%60)+' 秒':n+' 秒'
   const duration = n => n>=3600 ? Math.floor(n/3600)+' 小时 '+elapsed(n%3600) : elapsed(n)
   const offline=api.offline
@@ -24,9 +24,54 @@ export function mountReport(root, api) {
   const quiet = html => `<p class="note">${html}</p>`
   const metric = (label,value) => `<div class="metric"><small>${label}</small><strong>${value}</strong></div>`
   const tile = (title,html,cls='') => `<section class="tile ${cls}"><h3>${title}</h3>${html}</section>`
-  const monthName = i => (i+1)+' 月'
   const days=['一','二','三','四','五','六','日']
-  let years=[],friends=[],groups=[],groupYears=[],year,peer,mode=api.personalEnabled===false?'group':'personal',page=0,report,prior,serial=0,busy=false
+  let years=[],friends=[],groups=[],pairYears=[],groupYears=[],rolling,year,peer,mode=api.personalEnabled===false?'group':'personal',page=0,report,prior,serial=0,busy=false
+  const annualYears = list => [...new Set(list.flatMap(f=>f.years))].sort((a,b)=>b-a)
+  const periodName = () => year===0?'最近一年':year+' 年'
+  const periodTitle = () => year===0?'最近一年':String(year)
+  const periodDates = range => (range.start+' — '+range.end).replaceAll('-','.')
+  const beijing = seconds => new Date((seconds+8*3600)*1000).toISOString().slice(0,19)
+  // Freeze the bounds returned by the report, including partial first/last days.
+  function sessionFilter(day){
+    const range=report.range
+    const start=range?beijing(range.from):year+'-01-01T00:00'
+    const end=range?beijing(range.to):year+'-12-31T23:59'
+    return {start:!day||day===start.slice(0,10)?start:day+'T00:00',
+      end:!day||day===end.slice(0,10)?end:day+'T23:59'}
+  }
+  function monthAt(index){
+    const first=report.range?.start
+    const month=(first?Number(first.slice(5,7))-1:0)+index
+    return {year:(first?Number(first.slice(0,4)):year)+Math.floor(month/12),month:month%12+1}
+  }
+  const monthName = i => {
+    const m=monthAt(i)
+    return (report.range?m.year+' 年 ':'')+m.month+' 月'
+  }
+  const monthLabel = i => {
+    const m=monthAt(i)
+    return report.range&&(i===0||i===report.months.length-1||m.month===1)?String(m.year).slice(-2)+'.'+pad(m.month):m.month+' 月'
+  }
+  const dayMs=86400000
+  // Day keys are Beijing calendar dates, so UTC arithmetic avoids host DST shifts.
+  function calendarSpan(){
+    const range=report.range
+    const start=range?Date.parse(range.start):Date.UTC(year,0,1)
+    const end=range?Date.parse(range.end)+dayMs:Date.UTC(year+1,0,1)
+    const offset=(new Date(start).getUTCDay()+6)%7,n=(end-start)/dayMs
+    return {start,n,offset,weeks:Math.ceil((n+offset)/7)}
+  }
+  const monthMarkers = ({start,n,offset}) => {
+    const labels=[]
+    for(let i=0;i<report.months.length;i++){
+      const m=monthAt(i)
+      const first=Math.max(0,(Date.UTC(m.year,m.month-1,1)-start)/dayMs)
+      const next=Math.min(n,(Date.UTC(m.year,m.month,1)-start)/dayMs)
+      // A partial month spanning only one or two cells cannot fit a label.
+      if(next-first>=16)labels.push({i,week:Math.floor((first+offset)/7),month:m.month})
+    }
+    return labels
+  }
   let pair=false, selectedDay='', saving=false
   const reduced=matchMedia('(prefers-reduced-motion: reduce)')
   const pool = () => (mode==='group'?groups:friends).filter(f=>f.years.includes(year))
@@ -71,10 +116,16 @@ export function mountReport(root, api) {
     pair=mode==='pair'
     const group=mode==='group',specific=pair||group
     const label=group?'群聊':pair?'双人':'个人', pick=group?'选择群聊':'选择好友'
-    const available=group?groupYears:years
-    if(!available.includes(year))year=available[0]??years[0]??groupYears[0]
+    const available=group?groupYears:pair?pairYears:years
+    const previous=Number(beijing(Date.now()/1000).slice(0,4))-1
+    if(!available.includes(year)&&!(year===0&&rolling)){
+      year=available.includes(previous)?previous:available[0]??years[0]??groupYears[0]
+    }
+    const choices=available.length?available:[year]
+    const options=rolling?[0,...choices.filter(y=>y!==0)]:choices
+    const empty=!available.includes(year)||specific&&!pool().length
     if(!peer?.years.includes(year))peer=null
-    api.homeControls({years:available.length?available:[year],year,mode,
+    api.homeControls({years:options,year,mode,
       select:value=>{if(year!==value){year=value;home()}},
       selectMode:value=>{if(mode!==value){mode=value;peer=null;home()}}
     })
@@ -85,7 +136,8 @@ export function mountReport(root, api) {
         ${current?'':landscape()}
         <div class="intro">
           <div class="kicker">MOECT <i></i> ANNUAL</div>
-          <div class="year">${year}</div>
+          <div class="year">${year===0?'<span class="rolling-name">最近一年</span>':year}</div>
+          ${year===0?`<div class="rolling-dates" title="按北京时间，从生成年报的时刻向前推一年">${esc(periodDates(rolling))}</div>`:''}
           <h2>${group?'群里的这一年':pair?'我们聊过的这一年':'这一年的对话'}</h2>
           <p>${group?'选一个群，重温最热闹的日子和群友的故事。':pair?'选一位好友，看看你们的聊天默契。':'从第一条消息，到最热闹的那一天。'}</p>
         </div>
@@ -93,9 +145,9 @@ export function mountReport(root, api) {
       <div class="options">
         <div><slot name="year"></slot></div>
         ${specific?btn('pick',icon('pair')+trimmed(peer?.display||pick)+icon('down'),'pick person','aria-label="'+pick+'"'):''}
-        ${btn('start','生成'+label+'年报'+icon('right'),'primary start',!available.length||(specific&&!pool().length)?'disabled':'')}
+        ${btn('start','生成'+label+'年报'+icon('right'),'primary start',empty?'disabled':'')}
       </div>
-      <footer>${icon('lock')}${specific&&!pool().length?'这一年没有可统计的'+(group?'群聊':'好友私聊')+'，请切换年份。':group?
+      <footer>${icon('lock')}${empty?periodName()+'没有可统计的'+(group?'群聊':pair?'好友私聊':'消息')+'，请切换时间范围。':group?
         '仅在本机生成，可能展示群名、成员昵称、头像和群里常说的短句。':'仅在本机分析当前快照。隐藏会话和系统消息不计入年报。'}</footer>
     </div>`
     if(!current){paint(shell);return}
@@ -120,10 +172,11 @@ export function mountReport(root, api) {
       if(api.signal.aborted||serial!==run)return
       years=result.years;friends=result.friends;groups=result.groups||[]
       groupsLoaded=!!result.groups
-      groupYears=[...new Set(groups.flatMap(g=>g.years))].sort((a,b)=>b-a)
+      rolling=result.rolling
+      pairYears=annualYears(friends);groupYears=annualYears(groups)
       if(!years.length&&groupYears.length)mode='group'
       if(!years.length&&!groupYears.length)return problem('当前归档没有可统计的聊天记录','init')
-      year=years[0];home()
+      home()
     }catch(e){if(serial===run&&!api.signal.aborted)problem(e.message,'init')}
   }
   async function generate(friend,target=friend?(mode==='group'?'group':'pair'):'personal'){
@@ -135,13 +188,17 @@ export function mountReport(root, api) {
     const pending=setTimeout(()=>{
       if(api.signal.aborted||serial!==run)return
       root.inert=false
-      waiting('正在生成'+year+' 年的'+(target==='group'?'群聊':friend?'双人':'个人')+'年报','在本机统计，较大的归档需要一些时间。','cancel')
+      waiting('正在生成'+periodName()+'的'+(target==='group'?'群聊':friend?'双人':'个人')+'年报','在本机统计，较大的归档需要一些时间。','cancel')
     },150)
     try{
-      const result=await api.generate({year,mode:target,...(friend?{session:friend.username}:{})})
+      const result=await api.generate({year,...(year===0?{rolling:true}:{}),mode:target,...(friend?{session:friend.username}:{})})
       if(api.signal.aborted||serial!==run)return
       busy=false
-      if(!result.total&&!result.hasEvents)return problem('这个年份没有可统计的消息','back')
+      if(!result.total&&!result.hasEvents)return problem('这个时间范围没有可统计的消息','back')
+      if(year===0){
+        if(!result.range)return problem('请重新读取年报的时间范围','init')
+        rolling=result.range
+      }
       report=result;mode=target;pair=target==='pair';peer=friend;page=0;selectedDay=''
       draw()
     }catch(e){if(serial===run&&!api.signal.aborted)problem(e.message,'back')}
@@ -211,7 +268,8 @@ export function mountReport(root, api) {
     return `<section class="lead">
       ${panorama()}
       <div class="letter">
-        <div class="kicker">MOECT <i></i> ${year}</div>
+        <div class="kicker">MOECT <i></i> ${periodTitle()}</div>
+        ${d.range?`<div class="rolling-dates" title="北京时间 ${beijing(d.range.from).replace('T',' ')} 至 ${beijing(d.range.to).replace('T',' ')}">${esc(periodDates(d.range))}</div>`:''}
         <h2>${intro}</h2>
         <p class="total"><strong class="big" aria-label="${num(d.total)}" style="--figures:${num(d.total).length}">${roll(d.total)}</strong> 条消息</p>
         <div class="byline">${headline}</div>
@@ -219,13 +277,13 @@ export function mountReport(root, api) {
         ${d.unknown?metric('方向未知',num(d.unknown)):''}${metric(pair?'双向聊天':'好友 · 群聊',favorite)}</div>
       </div></section>
       <section class="season">
-        <div class="inline"><h3>十二个月的起伏</h3><span class="summary" aria-live="polite">${monthName(top)}最热闹，共 ${num(d.months[top])} 条</span></div>
+        <div class="inline"><h3>${d.range?'每月消息量':'十二个月的起伏'}</h3><span class="summary" aria-live="polite">${monthName(top)}最热闹，共 ${num(d.months[top])} 条</span></div>
         <div class="bars">
           <svg viewBox="0 0 960 80" preserveAspectRatio="none" aria-hidden="true">
             <defs><linearGradient id="tide" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".28"/><stop offset="1" stop-color="currentColor" stop-opacity=".02"/></linearGradient></defs>
             <path d="${line}V80H0Z" fill="url(#tide)"/><path d="${line}" stroke="currentColor" stroke-width="1.8" fill="none" vector-effect="non-scaling-stroke"/>
           </svg>
-          ${d.months.map((v,i)=>btn('bar:'+i,`<i style="--point:${(76-72*v/d.months[top])/80*100}%"></i><small>${monthName(i)}</small>`,'',`aria-label="${monthName(i)}，${num(v)} 条" aria-pressed="${i===top}"`)).join('')}
+          ${d.months.map((v,i)=>btn('bar:'+i,`<i style="--point:${(76-72*v/d.months[top])/80*100}%"></i><small data-month="${monthAt(i).month}">${monthLabel(i)}</small>`,'',`title="${monthName(i)}" aria-label="${monthName(i)}，${num(v)} 条" aria-pressed="${i===top}"`)).join('')}
         </div>
       </section>
       <div class="dates"><span>年内首次　${esc(d.first)}</span><i></i><span>年内最后　${esc(d.last)}</span></div>
@@ -243,7 +301,8 @@ export function mountReport(root, api) {
     const weekday=days[(new Date(day).getUTCDay()+6)%7]
     const part=(s)=>s.slice(5).replace('-','.')
     const text=(key,value)=>{root.querySelector('.date-'+key).textContent=value}
-    text('title',range?`选中 ${span} 天`:(day===report.peak.date?'年度高峰日':'星期'+weekday))
+    const yearText=report.range&&range?(day.slice(0,4)+(day.slice(0,4)===until.slice(0,4)?'':'–'+until.slice(0,4))+' · '):''
+    text('title',range?`${yearText}选中 ${span} 天`:(day===report.peak.date?'年度高峰日':'星期'+weekday))
     text('value',range?part(day)+' — '+part(until):date(day))
     text('number',num(sum))
     text('share',range?`${active} 天有消息 · 占全年 ${share(sum)}`:sum?'占全年 '+share(sum):'这一天没有消息')
@@ -251,10 +310,8 @@ export function mountReport(root, api) {
     if(preview)preview.hidden=range||!sum
   }
   function calendar(){
-    const d=report,n=new Date(Date.UTC(year,1,29)).getUTCMonth()===1?366:365
+    const d=report,span=calendarSpan(),{n,start,offset,weeks}=span
     if(!d.days[selectedDay])selectedDay=d.peak.date
-    const offset=(new Date(Date.UTC(year,0,1)).getUTCDay()+6)%7
-    const count=Math.ceil((n+offset)/7),start=Date.UTC(year,0,1)
     const grid=list(n,i=>{
       const day=new Date(start+i*86400000).toISOString().slice(0,10),v=d.days[day]||0
       const style=`--level:${v?Math.round(19+81*Math.sqrt(v/d.peak.count)):5}%`
@@ -269,8 +326,8 @@ export function mountReport(root, api) {
           ${pair&&!offline?btn('dayPreview',icon('chat')+'看当天会话','mini'):''}</div>
       </section>
       <section class="almanac"><div class="inline"><h3>全年聊天日历</h3><small>周${days[top]}最热闹 · ${num(d.weekdays[top])} 条</small></div>
-        <div class="labels">${list(12,i=>`<span>${monthName(i)}</span>`)}</div>
-        <div class="calendar" role="group" aria-label="选择日期或拖选一段时间" style="--weeks:${count}">${list(offset,()=>'<i></i>')}${grid}</div>
+        <div class="labels" style="--weeks:${weeks}">${monthMarkers(span).map(({i,week,month})=>`<span style="grid-column:${week+1}" title="${monthName(i)}">${month} 月</span>`).join('')}</div>
+        <div class="calendar" role="group" aria-label="选择日期或拖选一段时间" style="--weeks:${weeks}">${list(offset,()=>'<i></i>')}${grid}</div>
         <div class="legend"><span>点选某天，或拖动选取一段时间</span>少 ${[0,1,3,6,10].map(v=>cell(v,10,'色阶')).join('')} 多</div>
       </section>
       <div class="run"><div><small>最长连续</small><h2>${d.streak.days} 天</h2></div>
@@ -325,7 +382,7 @@ export function mountReport(root, api) {
   function closest(){
     return `<div class="opening"><h2>每个月，和谁聊得最多？</h2>${quiet(offline?'按每月的私聊消息数统计。':'选择有记录的月份，打开与当月常聊好友的双人年报。')}</div>
       <div class="wall">${report.monthlyFriends.map((r,i)=>{
-        const content=`<small>${pad(i+1)} 月</small>${r?seal(r.name,r.username)+trimmed(r.name)+`<span>${num(r.count)} 条</span>`:'<span>—</span>'}`
+        const content=`<small>${monthLabel(i)}</small>${r?seal(r.name,r.username)+trimmed(r.name)+`<span>${num(r.count)} 条</span>`:'<span>—</span>'}`
         return offline||!r?`<div style="--i:${i}">${content}</div>`:btn('month:'+i,content,'',`style="--i:${i}"`)
       }).join('')}</div>
       <div class="duo">${report.fastFriends.map((r,i)=>tile(i?'回我最快的好友':'我回复最快的好友',r?`<div class="inline">${trimmed(r.name)}<strong>${elapsed(r.seconds)}</strong></div>`:quiet('可统计的对话不足'))).join('')}</div>
@@ -378,7 +435,7 @@ export function mountReport(root, api) {
     const d=report
     const keys=[...d.words,...d.emojis]
     const samples=keys.length?`<section class="typewriter">
-      <div class="machine-label"><span>MOECT</span><i></i>${year}</div>
+      <div class="machine-label"><span>MOECT</span><i></i>${periodTitle()}</div>
       <output aria-live="polite"></output>
       <div class="keyrow">${keys.map((r,i)=>btn('key:'+i,`<b>${esc(r.word)}</b><small>× ${num(r.count)}</small>`,'',`style="--i:${i}"`)).join('')}</div>
     </section>`:quiet(pair?'没有匹配到双方都用过的词语和表情。':'没有匹配到常用词或表情。')
@@ -388,9 +445,9 @@ export function mountReport(root, api) {
         '<h2>'+esc(s.persona||'暂无记录')+'</h2>'+quiet('发出 '+num(s.stickers)+' 个表情包，文字里用了 '+num(s.expressions)+' 次表情。'+
         (s.peakHour==null?'':'有 '+s.stickerDays+' 天在斗图，最爱在 '+pad(s.peakHour)+' 点发。'))+
         (pair?`<div class="echo">${[...d.pair.words[i].slice(0,3),...d.pair.emojis[i].slice(0,2)].map(r=>`<span>${esc(r.word)} × ${num(r.count)}</span>`).join('')}</div>`:''))).join('')}
-        ${pair?'':tile('一条消息能有多长？','<h2>'+num(d.styles[0].longest)+' 字</h2>'+quiet('这是今年你发出的最长一条文字或引用回复。'))}</div>`
+        ${pair?'':tile('一条消息能有多长？','<h2>'+num(d.styles[0].longest)+' 字</h2>'+quiet('这一年你发出的最长一条文字或引用回复。'))}</div>`
   }
-  const posterHint = () => pair ? '海报画面只保留年份和统计数字，文件名包含对方的显示名。' : '海报只保留年份和统计数字，不包含姓名、头像和聊天内容。'
+  const posterHint = () => pair ? '海报画面只保留时间范围和统计数字，文件名包含对方的显示名。' : '海报只保留时间范围和统计数字，不包含姓名、头像和聊天内容。'
   function studioAction(arg){
     const desk=root.querySelector('.studio-desk')
     if(arg==='book'){
@@ -421,7 +478,7 @@ export function mountReport(root, api) {
     if(c.count)tracks.push(['通话',duration(c.seconds),(pair?'双人':'私聊')+'通话有时长记录 '+num(c.count)+' 次，最长 '+duration(c.longest)])
     const start=tracks.length>2?2:0
     return `<section class="studio-deck" aria-label="消息统计磁带机">
-      <div class="studio-model" aria-hidden="true"><i></i> MOECT · STEREO <span></span> M-${d.year}</div>
+      <div class="studio-model" aria-hidden="true"><i></i> MOECT · STEREO <span></span> M-${d.range?'12M':d.year}</div>
       <div class="studio-lcd" aria-live="polite" aria-atomic="true">${tracks.map(([,total,detail],i)=>
         `<div class="studio-track" ${i===start?'':'hidden'}><div><b>${total}</b><span>TR ${pad(i+1)}</span></div>${detail}</div>`).join('')}
       </div>
@@ -440,7 +497,7 @@ export function mountReport(root, api) {
             <svg viewBox="0 0 100 68" fill="none" stroke="currentColor" stroke-width="1.15">
               <circle cx="50" cy="24" r="16" fill="currentColor" stroke="none"/>
               ${d.months.map((n,i)=>`<path d="M0 ${41+i*2.2}Q 25 ${41+i*2.2-22*Math.sqrt(n/peak)} 50 ${41+i*2.2} T100 ${41+i*2.2}"/>`).join('')}
-            </svg>${d.year}</span>
+            </svg>${periodTitle()}</span>
         </span><span class="studio-hint">翻开年鉴</span>`,'studio-book','aria-expanded="false"')}
         <div class="studio-data"><h2>这一年，收发了</h2>
           <p><strong aria-label="${num(d.characters)}">${roll(d.characters)}</strong> 字</p>
@@ -458,32 +515,33 @@ export function mountReport(root, api) {
   }
 
   // A personal closing page, derived only from the selected year's counts.
+  const chartHint=()=>report.range?'从起始月顺时针排列，首尾两个月只统计范围内的消息。':'十二个点对应一到十二月。离中心越远，那个月的消息就越多。'
   function keepsake(){
     const d=report,h=d.hours.indexOf(Math.max(...d.hours))
     const names=pair?['深夜电台','日出搭档','早安搭子','午间碰头','午后茶友','黄昏同路人','晚间放映室','睡前加时赛']:['夜航员','追光的人','早间播报员','午间来信','午后茶客','日落收藏家','晚间放映员','月光常客']
     const name=names[h<5?0:h<7?1:h<11?2:h<14?3:h<17?4:h<19?5:h<22?6:7]
     const maximum=Math.max(...d.months)
     const stars=d.months.map((n,i)=>{
-      const angle=(i-2)*Math.PI/6, r=82+60*Math.sqrt(n/maximum)
+      const angle=(i-2)*2*Math.PI/d.months.length, r=82+60*Math.sqrt(n/maximum)
       return [174+Math.cos(angle)*r,174+Math.sin(angle)*r]
     })
     const constellation=`<svg viewBox="0 0 348 348" aria-hidden="true" class="constellation">
       ${[82,112,142].map(r=>`<circle cx="174" cy="174" r="${r}" fill="none" stroke="currentColor" stroke-dasharray="2 5" opacity=".27"/>`).join('')}
       <polygon points="${stars.join(' ')}" fill="currentColor" fill-opacity=".07" stroke="currentColor" stroke-opacity=".64" pathLength="1"/>
-      ${stars.map(([x,y],i)=>`<g style="--i:${i}">
+      ${stars.map(([x,y],i)=>`<g style="--i:${i}"><title>${monthName(i)} · ${num(d.months[i])} 条</title>
         <circle cx="${x}" cy="${y}" r="${d.months[i]?5:2}" fill="currentColor"/>
-        <text x="${x+(x-174)*.15}" y="${y+(y-174)*.15+4}" text-anchor="middle" fill="currentColor" font-size="11">${pad(i+1)}</text>
+        <text x="${x+(x-174)*.15}" y="${y+(y-174)*.15+4}" text-anchor="middle" fill="currentColor" font-size="11">${pad(monthAt(i).month)}</text>
       </g>`).join('')}
       <g class="orbit"><path d="M174 121 Q177 171 227 174 Q177 177 174 227 Q171 177 121 174 Q171 171 174 121Z" fill="currentColor"/></g>
     </svg>`
     return `<section class="keepsake">
-      <div><div class="kicker">MOECT <i></i> ${year}</div>
+      <div><div class="kicker">MOECT <i></i> ${periodTitle()}</div>
         <p>${pair?'你们的':'你的'}年度聊天印记</p><h2>${name}</h2>
         <p>${pad(h)}:00 到 ${pad(h)}:59，一共 ${num(d.hours[h])} 条消息。<br>这一年，${pair?'你们':'你'}在这个时段最活跃。</p>
         <small>${date(d.peak.date)}格外热闹，一天聊了 ${num(d.peak.count)} 条。</small>
       </div>${constellation}
     </section>
-    <div class="postnote">${quiet('十二个点对应一到十二月。离中心越远，那个月的消息就越多。')}${btn('poster','预览全景海报'+icon('right'),'soft','aria-expanded="false"')}</div>
+    <div class="postnote">${quiet(chartHint())}${btn('poster','预览全景海报'+icon('right'),'soft','aria-expanded="false"')}</div>
     <section class="print" hidden></section>`
   }
   function chapters(){
@@ -491,7 +549,7 @@ export function mountReport(root, api) {
   }
   function drawGroup(){
     const tools=offline?'':btn('back',icon('left'),'round','aria-label="返回"')+
-      '<div class="who">'+year+' · '+esc(report.display)+' 的群聊年报</div>'+
+      '<div class="who">'+periodTitle()+' · '+esc(report.display)+' 的群聊年报</div>'+
       btn('preview',icon('chat')+'预览','soft')+btn('export',icon('save')+'导出会话','soft')+
       btn('html',icon('html')+'导出 HTML','primary','title="分享前请检查群名、成员昵称、头像和群里常说的短句"')
     paint('<div class="book-shell'+(offline?' offline':'')+'">'+(tools?'<header>'+tools+'</header>':'')+
@@ -500,13 +558,13 @@ export function mountReport(root, api) {
     const host=root.querySelector('.group-host')
     const book=host.attachShadow({mode:'open'})
     book.innerHTML=report.pages
-    mountGroup(host,book)
+    mountGroup(host,book,year===0)
   }
   function draw(){
     if(mode==='group'){pickDay=null;return drawGroup()}
     paint(`<div class="shell story">
       <header>${offline?'<b class="brand">MOECT</b>':btn('back',icon('left'),'round','aria-label="返回"')}
-        <div class="who">${year} · ${pair?'和 '+esc(peer.display)+' 的双人年报':'个人年报'}</div>
+        <div class="who">${periodTitle()} · ${pair?'和 '+esc(peer.display)+' 的双人年报':'个人年报'}</div>
         ${btn('save',icon('save')+'保存海报','soft','title="'+posterHint()+'"')}
         ${offline?'':btn('html',icon('html')+'导出 HTML','primary','title="导出离线年报，包含显示名和统计数据，不含聊天原文"')}
       </header>
@@ -625,7 +683,7 @@ export function mountReport(root, api) {
       c.globalAlpha=.78;c.fillStyle=tone;circle(-105,58,63);c.fill()
     }
     c.restore()
-    type(d.year+' 年，'+(pair?'我们聊了':'我收发了'),64,207,42,ink,600)
+    type(periodName()+'，'+(pair?'我们聊了':'我收发了'),64,207,42,ink,600)
     const width=type(num(d.total),59,329,122,tone,700,'left',464)
     type('条消息',80+width,326,30)
     const highest=Math.max(...d.hours),hour=d.hours.indexOf(highest)
@@ -660,13 +718,12 @@ export function mountReport(root, api) {
 
     type('聊天日历',64,870,36,ink,600)
     type(date(d.peak.date)+' 最热闹   ·   '+num(d.peak.count)+' 条',1016,868,26,tone,600,'right')
-    const start=Date.UTC(d.year,0,1),offset=(new Date(start).getUTCDay()+6)%7
-    const count=(Date.UTC(d.year+1,0,1)-start)/86400000,step=911/Math.ceil((count+offset)/7)
+    const span=calendarSpan(),{start,offset,n:count,weeks}=span,step=911/weeks
+    for(const {week,month} of monthMarkers(span))type(pad(month),105+week*step,932,22,sub)
     for(const i of [0,2,4,6])type(days[i],64,972+i*21,20,sub)
     for(let i=0;i<count;i++){
       const day=new Date(start+i*86400000).toISOString().slice(0,10)
       const n=d.days[day]||0,x=105+Math.floor((i+offset)/7)*step
-      if(day.endsWith('-01'))type(day.slice(5,7),x,932,22,sub)
       c.fillStyle=day===d.peak.date?detail:tone
       c.globalAlpha=n ? .22+.78*Math.sqrt(n/d.peak.count) : .09
       c.fillRect(Math.round(x),956+(i+offset)%7*21,Math.floor(step)-2,17)
@@ -681,7 +738,7 @@ export function mountReport(root, api) {
     })
     rule(1357)
     type(pair?'有 '+num(d.pair.mutualDays)+' 天，双方都发过消息':num(d.friends)+' 位好友   /   '+num(d.groups)+' 个群聊',64,1410,24,tone,600)
-    type(d.partialShards?'仅含可读取记录':'M O E C T   /   '+d.year,1016,1410,22,sub,500,'right')
+    type(d.partialShards?'仅含可读取记录':d.range?periodDates(d.range):'M O E C T   /   '+d.year,1016,1410,22,sub,500,'right')
     return canvas
   }
   function poster(){
@@ -737,9 +794,9 @@ export function mountReport(root, api) {
         if(!friend){api.error('快照已变化，请重新生成年报');break}
         prior={report,page,selectedDay};generate(friend,room?'group':'pair');break
       }
-      case 'friend':case 'group':api.preview((action==='friend'?report.topFriends:report.topGroups)[i].username,year);break
-      case 'preview':api.preview(peer.username,year);break
-      case 'dayPreview':api.preview(peer.username,year,selectedDay);break
+      case 'friend':case 'group':api.preview((action==='friend'?report.topFriends:report.topGroups)[i].username,sessionFilter());break
+      case 'preview':api.preview(peer.username,sessionFilter());break
+      case 'dayPreview':api.preview(peer.username,sessionFilter(selectedDay));break
       case 'poster':{
         const frame=root.querySelector('.print')
         const open=frame.hidden
@@ -747,7 +804,7 @@ export function mountReport(root, api) {
         root.querySelector('.keepsake').hidden=open
         button.setAttribute('aria-expanded',open)
         button.innerHTML=open?icon('left')+'回到印记':'预览全景海报'+icon('right')
-        root.querySelector('.postnote p').textContent=open?posterHint():'十二个点对应一到十二月。离中心越远，那个月的消息就越多。'
+        root.querySelector('.postnote p').textContent=open?posterHint():chartHint()
         if(open)frame.replaceChildren(posterCanvas())
         else frame.replaceChildren()
         root.querySelector('article').scrollTop=0
@@ -762,7 +819,7 @@ export function mountReport(root, api) {
         pickDay(choices[Math.floor(Math.random()*choices.length)])
         break
       }
-      case 'export':api.exportYear(peer.username,year);break
+      case 'export':api.exportYear(peer.username,sessionFilter());break
       case 'save':case 'html':{
         if(saving)return
         saving=true
@@ -972,7 +1029,7 @@ function mountHorizon(host, matrix, pairHours){
 }
 
 // wuuud group recap controls, scoped to one report instead of the host window.
-function mountGroup(host,book){
+function mountGroup(host,book,rolling){
   const pages=[...book.querySelectorAll('.pg')]
   if(!pages.length)return
   const get=id=>book.getElementById(id)
@@ -1092,7 +1149,7 @@ function mountGroup(host,book){
   if(read&&grid){
     const picks=book.querySelectorAll('[data-pick]'),scenes=book.querySelectorAll('[data-scene]')
     const title=get('spot-title'),total=get('spot-total'),memo=get('spot-memo')
-    const label=cell=>cell.dataset.d.slice(5).replace('-','.')
+    const label=cell=>cell.dataset.d.slice(rolling?2:5).replaceAll('-','.')
     const annual=[...grid.querySelectorAll('[data-d]')].reduce((n,el)=>n+Number(el.dataset.c),0)
     const pick=mountCalendar(grid,({first,last,end,range,sum,active,span})=>{
       const date=range?'':end.dataset.d

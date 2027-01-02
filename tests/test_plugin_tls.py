@@ -32,7 +32,9 @@ class PluginTlsTests(unittest.TestCase):
             pass
         self.first.connect.assert_called_once_with()
         self.first.close.assert_called_once_with()
-        self.assertEqual(self.first.request.call_args.args[3]["If-None-Match"], 'W/"moect-v1-3"')
+        headers = self.first.request.call_args.args[3]
+        self.assertEqual(headers["X-Moect-Runtime"], "2")
+        self.assertEqual(headers["If-None-Match"], 'W/"moect-v2-3"')
         self.alternate.assert_not_called()
 
     def test_expired_path_uses_only_the_independent_bundle_before_sending(self):

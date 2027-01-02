@@ -31,6 +31,11 @@ button.primary:hover:not(:disabled){background:color-mix(in srgb,var(--tone) 89%
 .intro{margin:24px 6.5% 11%;animation:rise .5s var(--lift) both}
 .kicker{font-size:11px;letter-spacing:.24em;gap:13px;font-weight:600}.kicker i{width:28px;height:1px;background:currentColor;opacity:.65}
 .year{font:normal clamp(86px,15cqw,154px)/1.1 Georgia,'Times New Roman',serif;letter-spacing:-.065em;margin:14px 0 18px -.04em}
+.rolling-name{display:block;font:550 .58em/1.6 system-ui,sans-serif;letter-spacing:.01em;white-space:nowrap}
+.rolling-dates{font-size:clamp(11px,1.5cqw,15px);color:var(--sub);font-variant-numeric:tabular-nums;letter-spacing:.045em}
+.intro .rolling-dates{margin:-5px 0 10px;color:inherit}
+.letter .rolling-dates{margin-top:6px}
+.letter .rolling-dates+h2{margin-top:6px}
 .intro h2{font-size:clamp(24px,3.4cqw,38px);color:var(--ink);font-weight:550;letter-spacing:.045em}
 .intro p{margin-top:10px;color:var(--sub);font-size:14px}
 .sky,.sun{transform-origin:588px 281px;animation:dawn .88s cubic-bezier(.21,.74,.26,1) both}
@@ -119,7 +124,8 @@ article>*{flex:none;min-width:0}
 .tile .note{margin-top:10px}
 .labels,.calendar,.heat{display:grid;gap:clamp(2px,.42cqw,5px);width:100%}
 .calendar{touch-action:none;user-select:none;grid-template-rows:repeat(7,1fr);grid-template-columns:repeat(var(--weeks),1fr);grid-auto-flow:column}
-.labels{grid-template-columns:repeat(12,1fr);font-size:11px;margin:15px 0 6px;color:var(--sub)}
+.labels span{white-space:nowrap}
+.labels{grid-template-columns:repeat(var(--weeks),minmax(0,1fr));font-size:11px;margin:15px 0 6px;color:var(--sub)}
 .cell{display:block;min-width:0;height:auto;width:100%;padding:0;background:color-mix(in srgb,var(--tone) var(--level),var(--paper));aspect-ratio:1;border-radius:25%;transition:transform .16s}
 .calendar button.cell{background:color-mix(in srgb,var(--tone) var(--level),var(--paper))}
 .calendar button.cell:hover:not(:disabled),.calendar .cell[aria-current]{outline:1.5px solid var(--tone);outline-offset:1px;transform:scale(1.12)}
@@ -290,8 +296,7 @@ img.seal{object-fit:cover}
   .actions{flex-wrap:wrap}.labels{font-size:8px}.labels span{white-space:nowrap}
   .comparison{gap:6px}.comparison b{font-size:12px;overflow-wrap:anywhere}
   .comparison small{font-size:11px}.summary{margin:4px 0}
-  .bars small{font-size:0}.bars small:before{font-size:10px;content:counter(month)}
-  .bars{counter-reset:month}.bars button{counter-increment:month}
+  .bars small{font-size:0}.bars small:before{font-size:10px;content:attr(data-month)}
   .keepsake{padding:24px;flex-direction:column}.keepsake .kicker{margin-bottom:14px}
   .keepsake h2,.keepsake small{margin-block:10px}.constellation{width:75%}
 }
